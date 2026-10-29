@@ -112,8 +112,24 @@ code, .id { font-family: var(--mono); font-size: 0.8125em; }
 
 .layout { flex: 1; display: flex; min-height: 0; }
 
-.map { position: relative; flex: 1; min-width: 0; }
-#graph { display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; }
+.map { position: relative; flex: 1; min-width: 0; background: var(--mist); }
+#graph { position: relative; display: block; width: 100%; height: 100%; cursor: grab; touch-action: none; }
+
+/* The terrain breathes: two contour layers fade in and out of phase. Opacity only,
+   so the browser composites it without redrawing anything. */
+.contours {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  animation: breathe 9s ease-in-out infinite;
+}
+#contourB { animation-delay: -4.5s; }
+@keyframes breathe {
+  0%, 100% { opacity: 0.3; }
+  50% { opacity: 1; }
+}
 #graph.dragging { cursor: grabbing; }
 #graph.over-node { cursor: pointer; }
 
@@ -312,6 +328,7 @@ details.history s { text-decoration-color: var(--edge); }
 .toast.error { background: var(--danger); }
 
 @media (prefers-reduced-motion: reduce) {
+  .contours { animation: none; opacity: 0.8; }
   .toast { transition: none; }
   .live.pulse::before { animation: none; }
 }
