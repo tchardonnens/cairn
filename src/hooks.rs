@@ -44,8 +44,12 @@ pub fn open_store(project: Option<&Path>) -> db::Result<Store> {
 /// `full` (the token-budgeted brief).
 pub fn session_start() -> Option<String> {
     let input = read_input();
-    let store = open_store(project_dir(&input).as_deref()).ok()?;
+    let project = project_dir(&input);
+    let store = open_store(project.as_deref()).ok()?;
     let _ = refresh_staleness(&store.conn, &store.root);
+    if crate::pr::sync_due(&store) {
+        spawn_pr_sync(&db::resolve_db_path(project.as_deref()), &store.root);
+    }
     let text = match std::env::var("CAIRN_BRIEF").unwrap_or_default().as_str() {
         "full" | "1" => brief(
             &store,
@@ -59,6 +63,52 @@ pub fn session_start() -> Option<String> {
         json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}})
             .to_string(),
     )
+}
+
+/// Re-check open pull requests in a detached `cairn pr sync`, so PRs merged or closed
+/// outside a session are caught up without delaying the session start.
+fn spawn_pr_sync(db_path: &Path, root: &Path) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["pr", "sync"])
+        .env("CAIRN_DB", db_path)
+        .env("CAIRN_PROJECT_DIR", root)
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0); // outlive the hook, and the host's process group
+    }
+    let _ = cmd.spawn();
+}
+
+/// PostToolUse: when the agent just acted on a pull request (`gh pr …` or a GitHub MCP
+/// tool), record the PR and its current state. Silent; it never adds to the context.
+pub fn post_tool_use() -> Option<String> {
+    let input = read_input();
+    let actions = crate::pr::actions_in_hook(&input);
+    if actions.is_empty() {
+        return None;
+    }
+    let project = project_dir(&input);
+    let cwd = input
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .or_else(|| project.clone())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut store = open_store(project.as_deref()).ok()?;
+    for a in &actions {
+        if let Some(info) = crate::pr::resolve(a, &cwd) {
+            let _ = crate::pr::record(&mut store, &info);
+        }
+    }
+    None
 }
 
 /// Stop (opt-in with CAIRN_NUDGE=1): after a stretch of work with no `remember`

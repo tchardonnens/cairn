@@ -102,6 +102,7 @@ A local page that draws the graph as a map. Each entity is a badge sized by how 
 
 - **Browse:** drag, zoom, click a stone to read it, double-click to explore its neighbourhood. The type legend doubles as a filter.
 - **Pick a project:** when the graph has entities of type `project` (or `repo`, `repository`), a picker at the top of the sidebar narrows the map, *Recently changed* and *Worth checking* to one of them. An entity belongs to the project it is fewest relations away from, in either direction; one equally close to several, like a person on two teams, appears in each. *Not in a project* shows what no project reaches. The choice is remembered.
+- **Pull requests:** tracked PRs, grouped by state (in review, open, draft, merged, closed), for the selected project or for everything.
 - **Search:** one box, running the same hybrid search agents use. Each result, and each fact that matched, is labelled with how it was found: by name or id, as exact text, by shared words (typos forgiven), or by similar meaning. Matches stay lit on the map.
 - **Fix memory:** edit, delete or confirm facts (edits keep the earlier wording as history), add facts with sources, connect or disconnect entities, rename, pin, or forget. Every edit goes through the same code path as the agents' tools.
 - **Watch it live:** changes agents make in other sessions appear within two seconds.
@@ -188,6 +189,25 @@ CAIRN_EMBED_API_KEY=...
 
 When the server starts (and at `SessionStart`), cairn diffs git `HEAD` against the `HEAD` it saw last time. Facts and relations whose `source` points at a changed file, and that were recorded at or before that commit, are flagged ⚠ stale. They stay flagged in recalls until the agent `confirm`s or `supersede`s them. `filter: {"stale": true}` lists them all. Sources like `./src/a.rs:42`, `src/a.rs#L10-20` and absolute paths inside the repo all resolve to `src/a.rs`; URLs and prose never go stale.
 
+## Pull requests
+
+cairn keeps track of the pull requests agents work on, per project. A `PostToolUse` hook (Claude Code and Codex) watches for `gh pr …` commands and GitHub MCP pull-request tools. Each PR touched becomes a `pull_request` entity, `pr:<owner>/<repo>#<n>`, holding:
+
+- **State:** `draft`, `open`, `in review` (reviewers requested or reviewing, with *approved* or *changes requested* once decided), `merged` or `closed`. It is one fact that a change supersedes, so the history of transitions is kept with dates.
+- **Project:** a `part_of` link to the project entity named after the repository (an existing `project`/`repo` entity, matched by name or `owner/repo` alias), created if missing.
+- **What it changes:** `touches` links to the entities its changed files describe (`file:` entities, and entities with facts citing those files, services first; at most 15).
+- **Who and where:** branch, author, and `authored_by` when the person is known.
+
+State comes from `gh pr view` when the GitHub CLI is installed and signed in, and is otherwise inferred from the action. The hook runs asynchronously, so it adds no latency to the agent's turn, and exits immediately for any other command. At session start, PRs still in flight are re-checked in a detached background process (at most every 10 minutes), which catches merges and closes made on GitHub.
+
+The `pr-tracking` skill tells agents what the hook can't infer (services the change affects, why it exists, decisions it implements) and how to answer "what's open on this project?": `recall` with `filter: {"type": "pull_request", "related_to": "project:shop"}`. In the UI, the sidebar lists tracked pull requests grouped by state, scoped to the selected project. From a terminal:
+
+```bash
+cairn pr list [--all]          # in flight, or everything, with states
+cairn pr record <url|number>   # track a PR the hook didn't see (opened in the browser, by a teammate)
+cairn pr sync                  # re-check every open PR now
+```
+
 ## Design notes
 
 - **One rowid space.** Every searchable row is an entity description (`2 × nodes.rowid`) or a fact (`2 × observations.id + 1`). A single function, `index::index_row`, sets or clears a row's text and updates the keyword index, the trigram index, the vocabulary and the embedding queue together, so they can't drift. Deletes are O(log n) everywhere.
@@ -202,7 +222,8 @@ When the server starts (and at `SessionStart`), cairn diffs git `HEAD` against t
 cairn serve
 cairn recall [query] [--mode M] [--type T] [--namespace NS] [--source P] [--related-to ID] [--since 7d] [--case-sensitive]
 cairn ui [--port N] [--open]
-cairn reindex | brief [--budget N] | stats | refresh | path | hook <session-start|stop>
+cairn pr list [--all] | pr record <url|number|branch> [-R owner/repo] | pr sync
+cairn reindex | brief [--budget N] | stats | refresh | path | hook <session-start|stop|post-tool-use>
 ```
 
 ## Development

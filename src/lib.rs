@@ -8,6 +8,7 @@
 //! - [`git`]: flags facts stale when their source files change
 //! - [`mcp`]: synchronous stdio MCP server
 //! - [`hooks`]: Claude Code hook entry points
+//! - [`pr`]: pull request tracking (state, project, touched entities)
 //! - [`ui`]: local web UI to see and edit the graph (`cairn ui`)
 
 pub mod brief;
@@ -18,6 +19,7 @@ pub mod git;
 pub mod hooks;
 pub mod index;
 pub mod mcp;
+pub mod pr;
 pub mod search;
 pub mod store;
 pub mod ui;

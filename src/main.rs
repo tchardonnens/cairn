@@ -19,6 +19,10 @@ USAGE:
   cairn path                    Print the database path in use
   cairn hook session-start      Claude Code SessionStart hook (reads JSON on stdin)
   cairn hook stop               Claude Code Stop hook (active with CAIRN_NUDGE=1)
+  cairn hook post-tool-use      Records pull requests the agent acts on (reads JSON on stdin)
+  cairn pr list [--all]         Pull requests tracked for this project, by state
+  cairn pr record <PR> [-R o/r] Track a PR now: URL, number or branch (uses gh when present)
+  cairn pr sync                 Re-check open PRs with gh (also runs in the background at session start)
   cairn version
 
 ENV:
@@ -197,8 +201,9 @@ fn run() -> db::Result<ExitCode> {
             let out = match rest.first().map(String::as_str) {
                 Some("session-start") => hooks::session_start(),
                 Some("stop") => hooks::stop(),
+                Some("post-tool-use") => hooks::post_tool_use(),
                 _ => {
-                    eprintln!("usage: cairn hook <session-start|stop>");
+                    eprintln!("usage: cairn hook <session-start|stop|post-tool-use>");
                     return Ok(ExitCode::SUCCESS);
                 }
             };
@@ -206,10 +211,91 @@ fn run() -> db::Result<ExitCode> {
                 println!("{o}");
             }
         }
+        "pr" => return pr_command(rest),
         "version" | "--version" | "-V" => println!("cairn {}", env!("CARGO_PKG_VERSION")),
         "help" | "--help" | "-h" => println!("{USAGE}"),
         other => {
             eprintln!("unknown command `{other}`\n\n{USAGE}");
+            return Ok(ExitCode::from(2));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn pr_command(rest: &[String]) -> db::Result<ExitCode> {
+    use cairn::pr;
+    let mut store = hooks::open_store(None)?;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| store.root.clone());
+    match rest.first().map(String::as_str) {
+        Some("sync") => {
+            let changed = pr::sync(&mut store, &cwd)?;
+            if changed.is_empty() {
+                println!("no changes");
+            }
+            for c in changed {
+                println!("{c}");
+            }
+        }
+        Some("record") => {
+            let Some(arg) = rest.get(1) else {
+                eprintln!("usage: cairn pr record <url|number|branch> [-R owner/repo]");
+                return Ok(ExitCode::from(2));
+            };
+            let repo = rest
+                .iter()
+                .position(|a| a == "-R" || a == "--repo")
+                .and_then(|i| rest.get(i + 1))
+                .cloned();
+            let target = match pr::PrRef::parse_url(arg) {
+                Some(r) => pr::Target::Ref(r),
+                None => pr::Target::Arg {
+                    arg: Some(arg.clone()),
+                    repo,
+                },
+            };
+            let action = pr::Action {
+                target,
+                implied: None,
+            };
+            match pr::resolve(&action, &cwd) {
+                Some(info) => println!("{}", pr::record(&mut store, &info)?),
+                None => {
+                    eprintln!("cairn: couldn't identify that PR (is gh installed and signed in?)");
+                    return Ok(ExitCode::FAILURE);
+                }
+            }
+        }
+        Some("list") | None => {
+            let all = rest.iter().any(|a| a == "--all");
+            let mut stmt = store
+                .conn
+                .prepare("SELECT id, name FROM nodes WHERE type = ?1 ORDER BY updated_at DESC")?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map([pr::PR_TYPE], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            let mut shown = 0;
+            for (id, name) in rows {
+                let st = pr::current_state(&store, &id)?;
+                if !all && st.is_some_and(|s| !s.is_active()) {
+                    continue;
+                }
+                let label = st.map_or("unknown", |s| s.label());
+                println!("{label:<10} {name}  ({id})");
+                shown += 1;
+            }
+            if shown == 0 {
+                println!(
+                    "{}",
+                    if all {
+                        "no pull requests tracked"
+                    } else {
+                        "no open pull requests (--all for merged and closed)"
+                    }
+                );
+            }
+        }
+        Some(other) => {
+            eprintln!("unknown `cairn pr {other}`: use list, record or sync");
             return Ok(ExitCode::from(2));
         }
     }

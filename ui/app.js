@@ -440,12 +440,14 @@ const ICONS = {
   shield: ['M12 3l8 3v6c0 4.6-3.4 8.3-8 9.2-4.6-.9-8-4.6-8-9.2V6z', 'M9 12l2 2 4-4'],
   chart: ['M3 21h18', 'M6 21v-7', 'M11 21V5', 'M16 21v-10', 'M21 21V9'],
   ui: ['M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z', 'M3 8.5h18', 'M7 5.8h.01', 'M10 5.8h.01'],
+  pr: ['M6 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6z', 'M6 9v12', 'M18 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6z', 'M18 15V8a2 2 0 0 0-2-2h-4', 'M14.5 3.5L12 6l2.5 2.5'],
   thing: ['M12 20a8 8 0 1 0 0-16 8 8 0 0 0 0 16z', 'M12 12h.01'],
 };
 
 // Words that pick each icon. Matching tries the whole type, then each word in it,
 // then words that merely contain a keyword ("microservice"), first match wins.
 const ICON_WORDS = [
+  ['pr', 'pull_request pullrequest pr mr merge_request change_request changeset patchset'],
   ['endpoint', 'endpoint api route interface integration webhook rpc grpc graphql'],
   ['database', 'database db datastore store storage cache redis postgres postgresql mysql sqlite mongo sql bucket warehouse'],
   ['table', 'table schema model entity collection record dataset column'],
@@ -1200,11 +1202,30 @@ function overviewView() {
     }
     out.push(collapsible('recent', h('h3', null, 'Recently changed', h('span', { class: 'n' }, ov.recent.length)), ul));
   }
+  if (ov && ov.prs && ov.prs.length) out.push(pullRequests(ov.prs));
   if (G.total > G.nodes.length && !UI.focus) {
     out.push(h('p', { class: 'muted small more' },
       `The map shows the ${G.nodes.length} ${UI.project ? 'nearest' : 'most used'} of ${G.total} entities. Search to bring any of the others in.`));
   }
   return out;
+}
+
+const PR_ORDER = ['in review', 'open', 'draft', 'merged', 'closed'];
+
+/** Tracked pull requests, grouped by state: what's moving first. */
+function pullRequests(prs) {
+  const groups = new Map(PR_ORDER.map((s) => [s, []]));
+  const unknown = [];
+  for (const p of prs) (groups.get(p.state) || unknown).push(p);
+  const active = prs.filter((p) => ['in review', 'open', 'draft'].includes(p.state)).length;
+  const body = [];
+  for (const [state, list] of [...groups, ['state unknown', unknown]]) {
+    if (!list.length) continue;
+    const ul = h('ul', { class: 'list' });
+    for (const p of list) ul.append(h('li', { class: 'rel' }, entityButton(p.id, p.name, 'pull_request'), h('span', { class: 'verb small when' }, ago(p.updated_at))));
+    body.push(h('p', { class: 'pr-state' }, h('span', { class: 'pr-chip', 'data-state': state }, state), h('span', { class: 'n' }, list.length)), ul);
+  }
+  return collapsible('prs', h('h3', null, 'Pull requests', h('span', { class: 'n' }, active ? `${active} open` : prs.length)), ...body);
 }
 
 let overviewData = null;

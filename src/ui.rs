@@ -466,7 +466,7 @@ fn neighborhood(store: &Store, start: &str, depth: usize, cap: usize) -> Result<
 
 /// Entity types that stand for a project; their neighborhoods are what the page's
 /// project picker narrows the map to.
-const PROJECT_TYPES: &[&str] = &["project", "repo", "repository"];
+use crate::pr::PROJECT_TYPES;
 
 /// `project=` value meaning "entities no project reaches".
 const NO_PROJECT: &str = "-";
@@ -842,7 +842,25 @@ fn overview(store: &Store, q: &HashMap<String, String>) -> Result<Value> {
         .filter(|v| v.as_ref().map_or(true, |v| in_scope(v["id"].as_str().unwrap_or(""))))
         .take(12)
         .collect::<std::result::Result<_, _>>()?;
-    Ok(json!({"stale": stale, "recent": recent}))
+    // Pull requests, newest activity first; the state is the summary's first part.
+    let prs: Vec<Value> = conn
+        .prepare_cached(
+            "SELECT id, name, summary, updated_at FROM nodes WHERE type = ?1 ORDER BY updated_at DESC",
+        )?
+        .query_map([crate::pr::PR_TYPE], |r| {
+            let summary: Option<String> = r.get(2)?;
+            let state = summary
+                .as_deref()
+                .map(|s| s.split(" · ").next().unwrap_or(s))
+                .and_then(crate::pr::PrState::parse)
+                .map(|s| s.label());
+            Ok(json!({"id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?,
+                      "state": state, "updated_at": r.get::<_, i64>(3)?}))
+        })?
+        .filter(|v| v.as_ref().map_or(true, |v| in_scope(v["id"].as_str().unwrap_or(""))))
+        .take(60)
+        .collect::<std::result::Result<_, _>>()?;
+    Ok(json!({"stale": stale, "recent": recent, "prs": prs}))
 }
 
 #[cfg(test)]
