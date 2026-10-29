@@ -46,11 +46,11 @@ pub fn refresh_staleness(conn: &Connection, root: &Path) -> Result<usize> {
             {
                 let mut obs = conn.prepare_cached(
                     "UPDATE observations SET stale = 1
-                     WHERE source_path = ?1 AND valid_to IS NULL AND stale = 0 AND created_at < ?2",
+                     WHERE source_path = ?1 AND valid_to IS NULL AND stale = 0 AND created_at <= ?2",
                 )?;
                 let mut edg = conn.prepare_cached(
                     "UPDATE edges SET stale = 1
-                     WHERE source_path = ?1 AND valid_to IS NULL AND stale = 0 AND created_at < ?2",
+                     WHERE source_path = ?1 AND valid_to IS NULL AND stale = 0 AND created_at <= ?2",
                 )?;
                 for f in files.lines().map(str::trim).filter(|l| !l.is_empty()) {
                     flagged += obs.execute(params![f, commit_time])?;

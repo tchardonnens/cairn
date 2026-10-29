@@ -830,10 +830,15 @@ impl Store {
                 .collect::<std::result::Result<_, _>>()?;
             for (rel, other, other_name, out_dir, stale) in rows {
                 let warn = if stale { " ⚠ stale" } else { "" };
-                if out_dir {
-                    let _ = writeln!(s, "→ {rel} → {other_name} `{other}`{warn}");
+                let label = if other_name == other {
+                    format!("`{other}`")
                 } else {
-                    let _ = writeln!(s, "← {rel} ← {other_name} `{other}`{warn}");
+                    format!("{other_name} `{other}`")
+                };
+                if out_dir {
+                    let _ = writeln!(s, "→ {rel} → {label}{warn}");
+                } else {
+                    let _ = writeln!(s, "← {rel} ← {label}{warn}");
                 }
             }
         }
