@@ -88,7 +88,7 @@ async function act(fn, done) {
 
 // ------------------------------------------------------------------ theme
 
-const STONES = {
+const PALETTE = {
   light: ['#7f97a5', '#ab9275', '#7f9d85', '#a08193', '#b49a6a', '#6f889b', '#8f9c6b', '#a87f6d', '#86969a', '#9a90b5', '#6f9c9a', '#b28a8a'],
   dark: ['#6f8796', '#9a8266', '#6e8b74', '#8e7282', '#a08a5c', '#62798b', '#7f8b5e', '#966f5f', '#76858a', '#867ca1', '#5f8b89', '#9d7a7a'],
 };
@@ -99,19 +99,19 @@ function readTheme() {
   T = {
     mist: v('--mist'), paper: v('--paper'), ink: v('--granite'), slate: v('--slate'),
     contour: v('--contour'), edge: v('--edge'), trail: v('--trail'), lichen: v('--lichen'),
-    font: v('--font'), stones: darkScheme.matches ? STONES.dark : STONES.light,
+    font: v('--font'), palette: darkScheme.matches ? PALETTE.dark : PALETTE.light,
   };
   typeColor.cache = new Map();
   paper = null;
 }
 
-/** Stone colour per type: stable hash slot, linear probing among the types we know. */
+/** Colour per type: stable hash slot, linear probing among the types we know. */
 function typeColor(type) {
   if (!typeColor.cache.has(type)) {
     const used = new Set(typeColor.cache.values());
-    let i = hash(type) % T.stones.length;
-    for (let k = 0; k < T.stones.length && used.has(T.stones[i]); k++) i = (i + 1) % T.stones.length;
-    typeColor.cache.set(type, T.stones[i]);
+    let i = hash(type) % T.palette.length;
+    for (let k = 0; k < T.palette.length && used.has(T.palette[i]); k++) i = (i + 1) % T.palette.length;
+    typeColor.cache.set(type, T.palette[i]);
   }
   return typeColor.cache.get(type);
 }
@@ -196,7 +196,7 @@ async function poll() {
 // ------------------------------------------------------------------ layout
 
 function radius(n) {
-  return Math.min(26, 7 + 3.2 * Math.sqrt(n.degree) + Math.min(5, Math.sqrt(n.facts)));
+  return Math.min(28, 11 + 2.6 * Math.sqrt(n.degree) + Math.min(4, Math.sqrt(n.facts)));
 }
 
 function setGraph(data) {
@@ -204,7 +204,7 @@ function setGraph(data) {
   G.total = data.total;
   const nodes = data.nodes.map((n) => {
     const o = old.get(n.id);
-    return Object.assign(n, o ? { x: o.x, y: o.y, vx: 0, vy: 0, fx: o.fx, fy: o.fy, pts: o.pts } : { x: NaN, y: NaN, vx: 0, vy: 0 });
+    return Object.assign(n, o ? { x: o.x, y: o.y, vx: 0, vy: 0, fx: o.fx, fy: o.fy } : { x: NaN, y: NaN, vx: 0, vy: 0 });
   });
   G.byId = new Map(nodes.map((n) => [n.id, n]));
   G.edges = data.edges
@@ -329,30 +329,118 @@ function zoomAt(sx, sy, factor) {
 
 // ------------------------------------------------------------------ drawing
 
-/** Irregular pebble outline, stable per id: 9 jittered points, slightly flattened. */
-function stonePoints(id) {
-  const pts = [], n = 9, base = rand(id) * Math.PI * 2;
-  for (let i = 0; i < n; i++) {
-    const a = base + (i / n) * Math.PI * 2 + (rand(id + i) - 0.5) * 0.35;
-    const r = 1 + (rand(id + '#' + i) - 0.5) * 0.24;
-    pts.push([Math.cos(a) * r, Math.sin(a) * r * 0.84]);
+// Icons: 24×24 line drawings, 2-unit stroke, round caps. Drawn by hand for cairn so the
+// page needs nothing from the network; the same paths render on the map (Path2D) and in
+// the panel (inline SVG).
+const ICONS = {
+  database: ['M4 6a8 3 0 1 0 16 0a8 3 0 1 0 -16 0', 'M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6', 'M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3'],
+  table: ['M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z', 'M3 9h18', 'M3 15h18', 'M10 9v12'],
+  service: ['M4 3.5h16a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1z', 'M4 13.5h16a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1z', 'M7 7h.01', 'M7 17h.01', 'M11 7h6', 'M11 17h6'],
+  endpoint: ['M9 2v5', 'M15 2v5', 'M6 7h12v4a6 6 0 0 1-12 0z', 'M12 17v5'],
+  module: ['M12 2.5l8.5 4.75v9.5L12 21.5l-8.5-4.75v-9.5z', 'M3.5 7.25L12 12l8.5-4.75', 'M12 12v9.5'],
+  package: ['M3 4h18v4H3z', 'M4.5 8h15v11a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 19z', 'M10 12h4'],
+  file: ['M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z', 'M14 3v5h5', 'M9 13h6', 'M9 17h6'],
+  code: ['M8 7l-5 5 5 5', 'M16 7l5 5-5 5', 'M13.5 4l-3 16'],
+  person: ['M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z', 'M4 21c0-4.2 3.6-7 8-7s8 2.8 8 7'],
+  team: ['M9 10.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7z', 'M2 20.5c0-3.6 3.1-6 7-6s7 2.4 7 6', 'M16 3.7a3.5 3.5 0 0 1 0 6.6', 'M18.5 14.8c2.1.8 3.5 2.9 3.5 5.7'],
+  decision: ['M12 2.5v19', 'M12 5h6.5l2.5 2.5-2.5 2.5H12', 'M12 12.5H5.5L3 15l2.5 2.5H12'],
+  convention: ['M10 6h10', 'M10 12h10', 'M10 18h10', 'M3.5 6l1.5 1.5L7.5 5', 'M3.5 12l1.5 1.5 2.5-2.5', 'M3.5 18l1.5 1.5 2.5-2.5'],
+  concept: ['M9 18h6', 'M10 21h4', 'M12 3a6 6 0 0 0-3.6 10.8c.7.6 1.1 1.4 1.1 2.2v.5h5V16c0-.8.4-1.6 1.1-2.2A6 6 0 0 0 12 3z'],
+  queue: ['M3 6.5h12', 'M3 12h12', 'M3 17.5h12', 'M18 8.5l3.5 3.5-3.5 3.5'],
+  external: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z', 'M3 12h18', 'M12 3c2.5 2.5 3.8 5.5 3.8 9s-1.3 6.5-3.8 9c-2.5-2.5-3.8-5.5-3.8-9S9.5 5.5 12 3z'],
+  config: ['M4 6h9', 'M17 6h3', 'M15 4v4', 'M4 12h3', 'M11 12h9', 'M9 10v4', 'M4 18h11', 'M19 18h1', 'M17 16v4'],
+  job: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z', 'M12 7v5l3.5 2'],
+  test: ['M9 3h6', 'M10 3v6.5l-5.6 9.4A1.4 1.4 0 0 0 5.6 21h12.8a1.4 1.4 0 0 0 1.2-2.1L14 9.5V3', 'M7.5 15h9'],
+  warning: ['M12 3.5L2.5 20.5h19z', 'M12 10v4.5', 'M12 17.5h.01'],
+  doc: ['M4 19V5a2 2 0 0 1 2-2h14v15H6a2 2 0 0 0-2 2 2 2 0 0 0 2 2h14v-4', 'M8 7.5h8'],
+  folder: ['M3 7a2 2 0 0 1 2-2h4.5l2 2.5H19a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'],
+  key: ['M8 21a4.5 4.5 0 1 0 0-9 4.5 4.5 0 0 0 0 9z', 'M11.2 13.3L20.5 4', 'M17 7.5l2.5 2.5', 'M14.5 10l2 2'],
+  shield: ['M12 3l8 3v6c0 4.6-3.4 8.3-8 9.2-4.6-.9-8-4.6-8-9.2V6z', 'M9 12l2 2 4-4'],
+  chart: ['M3 21h18', 'M6 21v-7', 'M11 21V5', 'M16 21v-10', 'M21 21V9'],
+  ui: ['M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z', 'M3 8.5h18', 'M7 5.8h.01', 'M10 5.8h.01'],
+  thing: ['M12 20a8 8 0 1 0 0-16 8 8 0 0 0 0 16z', 'M12 12h.01'],
+};
+
+// Words that pick each icon. Matching tries the whole type, then each word in it,
+// then words that merely contain a keyword ("microservice"), first match wins.
+const ICON_WORDS = [
+  ['endpoint', 'endpoint api route interface integration webhook rpc grpc graphql'],
+  ['database', 'database db datastore store storage cache redis postgres postgresql mysql sqlite mongo sql bucket warehouse'],
+  ['table', 'table schema model entity collection record dataset column'],
+  ['service', 'service svc server backend microservice daemon worker app application system host cluster node'],
+  ['package', 'package library lib crate dependency dep sdk framework gem npm module_dependency vendor_lib'],
+  ['module', 'module component subsystem layer unit plugin extension'],
+  ['file', 'file path script source asset'],
+  ['code', 'function method class struct trait type code symbol fn handler hook enum interface_type'],
+  ['team', 'team org organization organisation group squad department'],
+  ['person', 'person user owner author contact people human customer member maintainer reviewer'],
+  ['decision', 'decision adr choice tradeoff trade_off'],
+  ['convention', 'convention rule policy guideline standard practice pattern checklist process style'],
+  ['concept', 'concept idea term glossary definition principle insight note topic theme'],
+  ['queue', 'queue stream event message channel bus pubsub kafka sqs topic_queue'],
+  ['external', 'external vendor provider third_party thirdparty saas partner website url link integration_partner'],
+  ['config', 'config configuration setting settings env environment flag feature_flag variable parameter option'],
+  ['job', 'job task cron schedule scheduler timer batch workflow pipeline migration'],
+  ['test', 'test tests testing experiment benchmark eval evaluation fixture'],
+  ['warning', 'bug issue incident gotcha problem error risk warning alert caveat pitfall todo'],
+  ['doc', 'doc docs document documentation spec specification rfc readme guide runbook article manual'],
+  ['folder', 'project repo repository folder directory dir monorepo workspace codebase'],
+  ['key', 'secret credential key token password certificate cert apikey api_key'],
+  ['shield', 'security permission role auth authn authz acl access threat'],
+  ['chart', 'metric kpi dashboard monitor monitoring measure stat stats slo sla'],
+  ['ui', 'ui screen page view frontend feature window dialog form'],
+];
+const ICON_INDEX = new Map();
+for (const [icon, words] of ICON_WORDS) for (const w of words.split(' ')) if (!ICON_INDEX.has(w)) ICON_INDEX.set(w, icon);
+
+function iconFor(type) {
+  if (iconFor.cache.has(type)) return iconFor.cache.get(type);
+  const t = String(type || '').toLowerCase().trim();
+  const words = t.split(/[^a-z0-9]+/).filter(Boolean);
+  let icon = ICON_INDEX.get(t.replace(/[^a-z0-9]+/g, '_'))
+    || words.map((w) => ICON_INDEX.get(w) || ICON_INDEX.get(w.replace(/s$/, ''))).find(Boolean);
+  if (!icon) {
+    outer: for (const [name, ws] of ICON_WORDS) for (const w of ws.split(' ')) if (w.length >= 4 && t.includes(w)) { icon = name; break outer; }
   }
-  return pts;
+  icon = icon || 'thing';
+  iconFor.cache.set(type, icon);
+  return icon;
+}
+iconFor.cache = new Map();
+
+const PATHS = new Map(); // icon name -> Path2D[]
+function iconPaths(name) {
+  if (!PATHS.has(name)) PATHS.set(name, ICONS[name].map((d) => new Path2D(d)));
+  return PATHS.get(name);
 }
 
-function stonePath(c, n, grow = 0) {
-  const pts = n.pts || (n.pts = stonePoints(n.id));
-  const r = n.r + grow;
-  const mid = (i) => { const p = pts[i % pts.length], q = pts[(i + 1) % pts.length]; return [((p[0] + q[0]) / 2) * r + n.x, ((p[1] + q[1]) / 2) * r + n.y]; };
-  c.beginPath();
-  const m0 = mid(pts.length - 1);
-  c.moveTo(m0[0], m0[1]);
-  for (let i = 0; i < pts.length; i++) {
-    const m = mid(i);
-    c.quadraticCurveTo(pts[i][0] * r + n.x, pts[i][1] * r + n.y, m[0], m[1]);
+/** Inline SVG icon for the panel and legend, coloured like the type. */
+function iconEl(type, size = 16) {
+  const NS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', size);
+  svg.setAttribute('height', size);
+  svg.setAttribute('class', 'ticon');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.style.color = shade(typeColor(type), T.ink, 0.35);
+  for (const d of ICONS[iconFor(type)]) {
+    const p = document.createElementNS(NS, 'path');
+    p.setAttribute('d', d);
+    svg.append(p);
   }
-  c.closePath();
+  return svg;
 }
+
+/** Mix two #rrggbb colours: t = 0 gives a, t = 1 gives b. */
+function shade(a, b, t) {
+  const pa = parseInt(a.slice(1), 16), pb = parseInt(b.slice(1), 16);
+  const ch = (p, sh) => (p >> sh) & 255;
+  const mix = (sh) => Math.round(ch(pa, sh) + (ch(pb, sh) - ch(pa, sh)) * t);
+  return '#' + ((mix(16) << 16) | (mix(8) << 8) | mix(0)).toString(16).padStart(6, '0');
+}
+
+const PIN = new Path2D('M12 2a7 7 0 0 0-7 7c0 5.2 7 13 7 13s7-7.8 7-13a7 7 0 0 0-7-7z');
 
 /** Contour lines from a smooth field: the map's paper, drawn once per size/theme. */
 function makePaper() {
@@ -410,7 +498,7 @@ function draw() {
   c.scale(V.k, V.k);
   c.translate(-V.x, -V.y);
 
-  // Trails between stones.
+  // Trails between entities.
   for (const e of G.edges) {
     if (!visible(e.s) || !visible(e.t)) continue;
     const on = sel && (e.src === sel || e.dst === sel);
@@ -433,37 +521,43 @@ function draw() {
   }
   c.setLineDash([]);
 
-  // Stones.
+  // Entities: a tinted badge in the type's colour, its icon drawn on top.
   for (const n of G.nodes) {
     if (!visible(n)) continue;
-    c.globalAlpha = faded(n) ? 0.22 : 1;
+    const alpha = faded(n) ? 0.22 : 1;
+    const color = typeColor(n.type);
+    c.globalAlpha = alpha;
     if (n.id === sel) {
-      stonePath(c, n, 5 / V.k);
+      c.beginPath(); c.arc(n.x, n.y, n.r + 5 / V.k, 0, Math.PI * 2);
       c.strokeStyle = T.trail; c.lineWidth = 2.5 / V.k; c.stroke();
     }
-    stonePath(c, n);
-    c.fillStyle = typeColor(n.type);
+    c.beginPath(); c.arc(n.x, n.y, n.r, 0, Math.PI * 2);
+    c.fillStyle = shade(color, T.mist, 0.62);
     c.fill();
-    c.strokeStyle = T.ink; c.globalAlpha *= 0.35; c.lineWidth = 1 / V.k; c.stroke();
-    c.globalAlpha = faded(n) ? 0.22 : 1;
-    // A soft highlight gives the stone some body.
-    c.save(); stonePath(c, n); c.clip();
-    c.fillStyle = 'rgba(255,255,255,0.18)';
-    c.beginPath(); c.ellipse(n.x - n.r * 0.3, n.y - n.r * 0.35, n.r * 0.7, n.r * 0.45, -0.4, 0, Math.PI * 2); c.fill();
+    c.strokeStyle = color; c.lineWidth = Math.max(1.4, n.r * 0.11); c.stroke();
+    const size = n.r * 1.15, k = size / 24;
+    c.save();
+    c.translate(n.x - size / 2, n.y - size / 2);
+    c.scale(k, k);
+    c.strokeStyle = shade(color, T.ink, 0.5);
+    c.lineWidth = 2.2;
+    c.lineCap = 'round'; c.lineJoin = 'round';
+    for (const p of iconPaths(iconFor(n.type))) c.stroke(p);
     c.restore();
-    if (n.stale) { // lichen on stones holding facts whose source changed
-      c.fillStyle = T.lichen;
-      for (let i = 0; i < 3; i++) {
-        const a = -0.9 + i * 0.32;
-        c.beginPath(); c.arc(n.x + Math.cos(a) * n.r * 0.92, n.y + Math.sin(a) * n.r * 0.8, (2.4 - i * 0.4), 0, Math.PI * 2); c.fill();
-      }
+    if (n.stale) { // facts whose cited source changed: a lichen dot, top left
+      c.beginPath(); c.arc(n.x - n.r * 0.72, n.y - n.r * 0.72, Math.max(3.2, n.r * 0.26), 0, Math.PI * 2);
+      c.fillStyle = T.lichen; c.fill();
+      c.strokeStyle = T.mist; c.lineWidth = 1.5; c.stroke();
     }
-    if (n.pinned) { // a tiny cairn on top
-      c.fillStyle = T.ink;
-      const top = n.y - n.r * 0.84 + 1;
-      for (let i = 0; i < 3; i++) {
-        c.beginPath(); c.ellipse(n.x, top - i * 3.4, 4.6 - i * 1.3, 1.6, 0, 0, Math.PI * 2); c.fill();
-      }
+    if (n.pinned) { // a map pin, top right
+      const ps = Math.max(9, n.r * 0.7), pk = ps / 24;
+      c.save();
+      c.translate(n.x + n.r * 0.55 - ps / 2, n.y - n.r * 0.95 - ps / 2);
+      c.scale(pk, pk);
+      c.fillStyle = T.ink; c.fill(PIN);
+      c.strokeStyle = T.mist; c.lineWidth = 2.5; c.stroke(PIN);
+      c.beginPath(); c.arc(12, 9, 2.6, 0, Math.PI * 2); c.fillStyle = T.mist; c.fill();
+      c.restore();
     }
   }
   c.restore();
@@ -499,7 +593,7 @@ function drawLabels(sel, near, faded) {
     const size = p >= 5 ? 14 : 12.5;
     c.font = `${p >= 5 ? 600 : 400} ${size}px ${T.font}`;
     const text = n.name.length > 34 ? n.name.slice(0, 33) + '…' : n.name;
-    const w = c.measureText(text).width, y = sy + n.r * V.k * 0.84 + 5;
+    const w = c.measureText(text).width, y = sy + n.r * V.k + 5;
     const box = [sx - w / 2 - 3, y - 1, sx + w / 2 + 3, y + size + 2];
     if (p < 5 && boxes.some((b) => box[0] < b[2] && box[2] > b[0] && box[1] < b[3] && box[3] > b[1])) continue;
     boxes.push(box);
@@ -682,7 +776,7 @@ function renderLegend() {
     el.append(h('button', {
       type: 'button', 'aria-pressed': String(shown), title: shown ? `Hide ${t.type}` : `Show ${t.type}`,
       onclick: () => { if (shown) UI.hidden.add(t.type); else UI.hidden.delete(t.type); renderLegend(); dirty = true; },
-    }, h('span', { class: 'swatch', style: { background: typeColor(t.type) } }), t.type, h('span', { class: 'count' }, t.count)));
+    }, iconEl(t.type), t.type, h('span', { class: 'count' }, t.count)));
   }
 }
 
@@ -703,19 +797,15 @@ function renderPanel() {
   const p = $('#panel');
   const scroll = p.scrollTop;
   p.replaceChildren();
-  if (UI.sel && UI.node) p.append(...entityView(UI.node));
-  else if (UI.search) p.append(...resultsView(UI.search));
-  else p.append(...overviewView());
+  const view = UI.sel && UI.node ? entityView(UI.node) : UI.search ? resultsView(UI.search) : overviewView();
+  p.append(...view.filter((el) => el != null)); // append(null) would print "null"
+
   p.scrollTop = UI.sel && UI.node && UI.node.id === p.dataset.id ? scroll : 0;
   p.dataset.id = UI.node ? UI.node.id : '';
 }
 
-function swatch(type) {
-  return h('span', { class: 'swatch', style: { background: typeColor(type) } });
-}
-
 function entityButton(id, name, type) {
-  return h('button', { type: 'button', class: 'link', onclick: () => select(id) }, type ? swatch(type) : null, type ? ' ' : null, name);
+  return h('button', { type: 'button', class: type ? 'link with-icon' : 'link', onclick: () => select(id) }, type ? iconEl(type) : null, h('span', null, name));
 }
 
 /** A button that asks for a second click before doing something destructive. */
@@ -755,7 +845,7 @@ function entityView(n) {
   } else {
     out.push(h('h2', null, n.name));
     out.push(h('div', { class: 'identity' },
-      h('span', { class: 'type' }, swatch(n.type), n.type),
+      h('span', { class: 'type' }, iconEl(n.type), n.type),
       h('code', { class: 'id', title: 'Copy id' }, n.id),
       h('button', { type: 'button', class: 'link small', onclick: () => { navigator.clipboard?.writeText(n.id); toast('Id copied'); } }, 'Copy id'),
       n.pinned ? h('span', null, 'Pinned') : null,
@@ -939,7 +1029,7 @@ function resultsView(s) {
   for (const r of s.results) {
     list.append(h('li', null, h('button', { type: 'button', class: 'result', onclick: () => select(r.id) },
       h('div', { class: 'name' }, r.name),
-      h('div', { class: 'line' }, swatch(r.type), r.type, h('code', { class: 'id' }, r.id)),
+      h('div', { class: 'line' }, iconEl(r.type), r.type, h('code', { class: 'id' }, r.id)),
       r.matched.map((f) => h('blockquote', null, f.text)),
     )));
   }

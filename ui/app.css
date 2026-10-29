@@ -1,4 +1,4 @@
-/* cairn: a trail map of what agents remember. Mineral palette, stones for entities. */
+/* cairn: a trail map of what agents remember. Mineral palette, an icon per entity type. */
 
 :root {
   --mist: #e8edef;
@@ -155,15 +155,17 @@ code, .id { font-family: var(--mono); font-size: 0.8125em; }
   color: var(--granite);
 }
 .legend button[aria-pressed="false"] { color: var(--slate); text-decoration: line-through; }
-.legend button[aria-pressed="false"] .swatch { opacity: 0.3; }
+.legend button[aria-pressed="false"] .ticon { opacity: 0.3; }
 .legend .count { color: var(--slate); }
 
-.swatch {
-  display: inline-block;
-  width: 12px;
-  height: 10px;
-  border-radius: 46% 54% 50% 50% / 56% 46% 54% 44%;
+.ticon {
   flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  vertical-align: -3px;
 }
 
 .zoom { position: absolute; right: 16px; bottom: 14px; display: flex; gap: 4px; }
@@ -223,6 +225,9 @@ code, .id { font-family: var(--mono); font-size: 0.8125em; }
   text-underline-offset: 3px;
 }
 .link:hover { text-decoration-color: var(--trail); }
+.link.with-icon { display: inline-flex; align-items: center; gap: 6px; text-decoration: none; }
+.link.with-icon span { text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--trail) 40%, transparent); text-underline-offset: 3px; }
+.link.with-icon:hover span { text-decoration-color: var(--trail); }
 .small { font-size: var(--step--1); }
 
 .list { list-style: none; margin: 0; padding: 0; }
