@@ -260,7 +260,7 @@ impl EmbedHandle {
             let loaded = match from_env() {
                 Ok(e) => e,
                 Err(err) => {
-                    eprintln!("cairn: semantic search disabled: {err}");
+                    crate::log(format_args!("semantic search disabled: {err}"));
                     *h2.error.lock().unwrap() = Some(err.to_string());
                     None
                 }
@@ -418,10 +418,10 @@ pub fn spawn_worker(
         let conn = match crate::db::open(&db_path) {
             Ok(c) => c,
             Err(err) => {
-                eprintln!(
-                    "cairn: embedding worker can't open {}: {err}",
+                crate::log(format_args!(
+                    "embedding worker can't open {}: {err}",
                     db_path.display()
-                );
+                ));
                 return;
             }
         };
@@ -430,7 +430,7 @@ pub fn spawn_worker(
         let Some(e) = handle.wait() else { return };
         loop {
             if let Err(err) = drain_pending(&conn, e.as_ref()) {
-                eprintln!("cairn: embedding failed: {err}");
+                crate::log(format_args!("embedding failed: {err}"));
             }
             match rx.recv_timeout(Duration::from_secs(30)) {
                 Ok(()) => while rx.try_recv().is_ok() {}, // coalesce bursts

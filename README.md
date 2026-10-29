@@ -91,7 +91,25 @@ Nothing waits for the model:
 - Facts are embedded with their entity's name ("Auth service: refresh tokens rotate on every use"), so a fact is understood in context.
 - Changing the model re-embeds everything automatically. `cairn reindex` does it eagerly.
 
-## Context injection: off by default
+## See and edit the graph
+
+```bash
+cairn ui            # http://127.0.0.1:7878, from inside the project
+cairn ui --open     # and open the browser
+```
+
+A local page that draws the graph as a map, with entities as stones sized by how connected they are and coloured by type. Lichen marks stones holding stale facts, and a small cairn marks pinned ones.
+
+- **Browse:** drag, zoom, click a stone to read it, double-click to explore its neighbourhood. The type legend doubles as a filter.
+- **Search:** the same hybrid search agents use, with the All, Exact, Words and Meaning modes. Matches stay lit on the map, and typos are corrected visibly.
+- **Fix memory:** edit, delete or confirm facts (edits keep the earlier wording as history), add facts with sources, connect or disconnect entities, rename, pin, or forget. Every edit goes through the same code path as the agents' tools.
+- **Watch it live:** changes agents make in other sessions appear within two seconds.
+
+It is one page embedded in the binary, with no build step and no network access. The server listens on 127.0.0.1 only and refuses requests addressed to any other host, which blocks DNS rebinding. Writes need a per-run token that only the page itself can read, so other websites can't change your memory. A strict Content-Security-Policy applies, and agent-written text is always rendered as text.
+
+From the plugins, the launcher works too: `<plugin dir>/scripts/cairn ui`.
+
+
 
 cairn never pushes context unless asked. The agent learns that memory exists from the server's short MCP instructions, and pulls with `recall`. `CAIRN_BRIEF` controls the `SessionStart` hook:
 
@@ -182,13 +200,14 @@ When the server starts (and at `SessionStart`), cairn diffs git `HEAD` against t
 ```
 cairn serve
 cairn recall [query] [--mode M] [--type T] [--namespace NS] [--source P] [--related-to ID] [--since 7d] [--case-sensitive]
+cairn ui [--port N] [--open]
 cairn reindex | brief [--budget N] | stats | refresh | path | hook <session-start|stop>
 ```
 
 ## Development
 
 ```bash
-cargo test                                   # 45 tests: unit, store, search (incl. a synthetic Model2Vec model and a concurrency stress test), git, MCP over stdio (incl. project detection)
+cargo test                                   # unit, store, search (incl. a synthetic Model2Vec model and a concurrency stress test), git, MCP over stdio, UI over HTTP
 cargo run --release --example bench          # latency, 20k entities / 100k facts
 claude plugin validate .
 codex plugin marketplace add . && codex plugin add cairn@cairn   # local install into Codex

@@ -13,6 +13,7 @@ USAGE:
   cairn recall [query] [--mode hybrid|exact|keyword|semantic] [--type T] [--namespace NS]
                [--source PATH] [--related-to ID] [--since 7d] [--case-sensitive] [--depth N] [--budget N]
   cairn reindex                 Embed everything not yet embedded (downloads the model if needed)
+  cairn ui [--port N] [--open]  Browse and edit the graph in a local web page (default port 7878)
   cairn stats                   Counts of entities, facts, relations, stale items
   cairn refresh                 Flag facts stale from git changes since last run
   cairn path                    Print the database path in use
@@ -39,6 +40,21 @@ fn flag(args: &[String], name: &str) -> Option<usize> {
         .and_then(|v| v.parse().ok())
 }
 
+fn open_browser(url: &str) {
+    let cmd = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(cmd)
+        .arg(url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
 fn sflag(args: &[String], name: &str) -> Option<String> {
     args.iter()
         .position(|a| a == name)
@@ -53,7 +69,7 @@ fn positional(args: &[String]) -> Vec<&str> {
         if skip {
             skip = false;
         } else if a.starts_with("--") {
-            skip = a != "--case-sensitive";
+            skip = !matches!(a.as_str(), "--case-sensitive" | "--open");
         } else {
             out.push(a.as_str());
         }
@@ -74,7 +90,7 @@ fn run() -> db::Result<ExitCode> {
             let open = move |hint: Option<&std::path::Path>| -> db::Result<cairn::store::Store> {
                 let store = hooks::open_store(hint)?;
                 let path = db::resolve_db_path(hint);
-                eprintln!("cairn: serving {}", path.display());
+                cairn::log(format_args!("serving {}", path.display()));
                 let notify = embed::spawn_worker(path, store.root.clone(), handle.clone());
                 Ok(store.with_embedder(handle.clone()).with_notify(notify))
             };
@@ -143,6 +159,31 @@ fn run() -> db::Result<ExitCode> {
                 "entities {}  facts {}  relations {}  stale {}",
                 s.nodes, s.observations, s.edges, s.stale
             );
+        }
+        "ui" => {
+            let store = hooks::open_store(None)?;
+            let db_path = db::resolve_db_path(None);
+            let handle = EmbedHandle::load_in_background();
+            let notify = embed::spawn_worker(db_path.clone(), store.root.clone(), handle.clone());
+            let store = store.with_embedder(handle).with_notify(notify);
+            let listener = cairn::ui::bind(flag(rest, "--port").map(|p| p as u16).unwrap_or(7878))?;
+            let open = rest.iter().any(|a| a == "--open");
+            let project = store.root.display().to_string();
+            cairn::ui::run(store, listener, db_path.clone(), |url| {
+                // Status output must never take the server down: if stdout is a closed
+                // pipe (`cairn ui | head -1`, a terminal gone away), ignore the error
+                // rather than panicking like println! would.
+                use std::io::Write as _;
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "cairn ui: {url}");
+                let _ = writeln!(out, "  project {project}");
+                let _ = writeln!(out, "  graph   {}", db_path.display());
+                let _ = writeln!(out, "Press Ctrl+C to stop.");
+                let _ = out.flush();
+                if open {
+                    open_browser(url);
+                }
+            })?;
         }
         "refresh" => {
             let store = hooks::open_store(None)?;

@@ -334,27 +334,9 @@ fn parse_roots(msg: &Value) -> Option<PathBuf> {
             let uri = r.get("uri")?.as_str()?;
             let rest = uri.strip_prefix("file://")?;
             let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-            let path = PathBuf::from(percent_decode(rest));
+            let path = PathBuf::from(crate::util::percent_decode(rest, false));
             path.is_dir().then_some(path)
         })
-}
-
-fn percent_decode(s: &str) -> String {
-    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len()
-            && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
-                out.push(h << 4 | l);
-                i += 3;
-                continue;
-            }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 pub fn serve(mut server: Server) -> std::io::Result<()> {
@@ -398,11 +380,15 @@ mod tests {
     #[test]
     fn decodes_file_uris() {
         assert_eq!(
-            percent_decode("/home/me/My%20Project"),
+            crate::util::percent_decode("/home/me/My%20Project", false),
             "/home/me/My Project"
         );
-        assert_eq!(percent_decode("/a%2"), "/a%2");
-        assert_eq!(percent_decode("/caf%C3%A9/%é"), "/café/%é");
+        assert_eq!(crate::util::percent_decode("/a%2", false), "/a%2");
+        assert_eq!(
+            crate::util::percent_decode("/caf%C3%A9/%é", false),
+            "/café/%é"
+        );
+        assert_eq!(crate::util::percent_decode("a+b%2Bc", true), "a b+c");
         let tmp = std::env::temp_dir();
         let uri = format!("file://{}", tmp.display());
         let msg = json!({"id": ROOTS_REQUEST_ID, "result": {"roots": [{"uri": "https://not-a-file"}, {"uri": uri}]}});

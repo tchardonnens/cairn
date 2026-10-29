@@ -1,0 +1,281 @@
+//! `cairn ui` over real HTTP: pages, JSON API, and the localhost protections.
+
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::process::{Child, Command, Stdio};
+
+struct Ui {
+    child: Child,
+    port: u16,
+    _tmp: tempfile::TempDir,
+}
+
+impl Drop for Ui {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+fn start() -> Ui {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cairn"))
+        .args(["ui", "--port", "0"])
+        .env("CAIRN_DB", tmp.path().join("g.db"))
+        .env("CAIRN_PROJECT_DIR", tmp.path())
+        .env("CAIRN_EMBED", "off")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let port: u16 = line
+        .trim()
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .trim_end_matches('/')
+        .parse()
+        .unwrap();
+    Ui {
+        child,
+        port,
+        _tmp: tmp,
+    }
+}
+
+struct Resp {
+    status: u16,
+    head: String,
+    body: String,
+}
+
+impl Resp {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap_or_else(|e| panic!("{e}: {}", self.body))
+    }
+}
+
+fn http(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> Resp {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
+        req.push_str(&format!("Host: 127.0.0.1:{port}\r\n"));
+    }
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+    s.write_all(req.as_bytes()).unwrap();
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).unwrap();
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    Resp {
+        status,
+        head: head.to_string(),
+        body: body.to_string(),
+    }
+}
+
+fn token(port: u16) -> String {
+    let page = http(port, "GET", "/", &[], "").body;
+    let start = page
+        .find("name=\"cairn-token\" content=\"")
+        .unwrap_or_else(|| panic!("no token in page: {page:?}"))
+        + 28;
+    page[start..start + 32].to_string()
+}
+
+#[test]
+fn serves_page_and_assets_with_strict_headers() {
+    let ui = start();
+    let r = http(ui.port, "GET", "/", &[], "");
+    assert_eq!(r.status, 200);
+    assert!(r.body.contains("<canvas id=\"graph\""));
+    assert!(!r.body.contains("{{TOKEN}}"), "token substituted");
+    assert!(
+        r.head
+            .contains("Content-Security-Policy: default-src 'none'; script-src 'self'")
+    );
+    assert!(r.head.contains("X-Content-Type-Options: nosniff"));
+    assert_eq!(http(ui.port, "GET", "/app.js", &[], "").status, 200);
+    assert_eq!(http(ui.port, "GET", "/app.css", &[], "").status, 200);
+    assert_eq!(http(ui.port, "GET", "/nope", &[], "").status, 404);
+    assert_ne!(token(ui.port), token(ui.port).replace(|_: char| true, "0"));
+}
+
+#[test]
+fn refuses_foreign_hosts_and_unauthenticated_writes() {
+    let ui = start();
+    let tok = token(ui.port);
+    let body = json!({"entities": [{"id": "svc:x"}]}).to_string();
+    let p = ui.port;
+
+    // DNS rebinding: the request reaches us, but for another name.
+    assert_eq!(
+        http(
+            p,
+            "GET",
+            "/api/graph",
+            &[("Host", &format!("evil.example:{p}"))],
+            ""
+        )
+        .status,
+        403
+    );
+    // Writes need the token...
+    assert_eq!(
+        http(
+            p,
+            "POST",
+            "/api/tool/remember",
+            &[("Content-Type", "application/json")],
+            &body
+        )
+        .status,
+        403
+    );
+    assert_eq!(
+        http(
+            p,
+            "POST",
+            "/api/tool/remember",
+            &[
+                ("Content-Type", "application/json"),
+                ("X-Cairn-Token", "0123")
+            ],
+            &body
+        )
+        .status,
+        403
+    );
+    // ...a JSON body (a plain form post can't send one without a preflight)...
+    assert_eq!(
+        http(
+            p,
+            "POST",
+            "/api/tool/remember",
+            &[("Content-Type", "text/plain"), ("X-Cairn-Token", &tok)],
+            &body
+        )
+        .status,
+        415
+    );
+    // ...and no foreign Origin.
+    assert_eq!(
+        http(
+            p,
+            "POST",
+            "/api/tool/remember",
+            &[
+                ("Content-Type", "application/json"),
+                ("X-Cairn-Token", &tok),
+                ("Origin", "https://evil.example")
+            ],
+            &body
+        )
+        .status,
+        403
+    );
+    // GET can't write.
+    assert_eq!(http(p, "GET", "/api/tool/remember", &[], "").status, 405);
+    // Nothing got in.
+    assert_eq!(http(p, "GET", "/api/stats", &[], "").json()["entities"], 0);
+
+    let ok = http(
+        p,
+        "POST",
+        "/api/tool/remember",
+        &[
+            ("Content-Type", "application/json"),
+            ("X-Cairn-Token", &tok),
+            ("Origin", &format!("http://127.0.0.1:{p}")),
+        ],
+        &body,
+    );
+    assert_eq!(ok.status, 200, "{}", ok.body);
+    assert_eq!(http(p, "GET", "/api/stats", &[], "").json()["entities"], 1);
+}
+
+#[test]
+fn api_round_trip() {
+    let ui = start();
+    let p = ui.port;
+    let tok = token(p);
+    let post = |name: &str, v: Value| {
+        http(
+            p,
+            "POST",
+            &format!("/api/tool/{name}"),
+            &[
+                ("Content-Type", "application/json"),
+                ("X-Cairn-Token", &tok),
+            ],
+            &v.to_string(),
+        )
+    };
+    let v0 = http(p, "GET", "/api/version", &[], "").json()["version"].clone();
+
+    let r = post(
+        "remember",
+        json!({
+            "entities": [{"id": "svc:auth", "name": "Auth service", "type": "service", "summary": "Tokens"}],
+            "observations": [{"entity": "svc:auth", "text": "Refresh tokens rotate on every use", "source": "src/auth.rs"}],
+            "relations": [{"from": "svc:auth", "rel": "depends_on", "to": "db:users"}]
+        }),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_ne!(
+        http(p, "GET", "/api/version", &[], "").json()["version"],
+        v0,
+        "version moves on writes"
+    );
+
+    let g = http(p, "GET", "/api/graph", &[], "").json();
+    assert_eq!(g["nodes"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        g["edges"][0],
+        json!({"src": "svc:auth", "rel": "depends_on", "dst": "db:users", "stale": false})
+    );
+
+    let n = http(p, "GET", "/api/node?id=auth%20service", &[], "").json();
+    assert_eq!(n["id"], "svc:auth");
+    assert_eq!(n["fact_list"][0]["source"], "src/auth.rs");
+    assert_eq!(n["outgoing"][0]["id"], "db:users");
+
+    let s = http(
+        p,
+        "GET",
+        "/api/search?q=rotate+tokens&mode=keyword",
+        &[],
+        "",
+    )
+    .json();
+    assert_eq!(s["results"][0]["id"], "svc:auth");
+    assert_eq!(
+        s["results"][0]["matched"][0]["text"],
+        "Refresh tokens rotate on every use"
+    );
+
+    // db:users was auto-created by the relation, with the default type.
+    let filtered = http(p, "GET", "/api/graph?type=service", &[], "").json();
+    assert_eq!(filtered["nodes"].as_array().unwrap().len(), 1);
+
+    // Tool errors are reported, not swallowed.
+    let bad = post("supersede", json!({"fact_id": 999}));
+    assert_eq!(bad.status, 422);
+    assert!(bad.json()["error"].as_str().unwrap().contains("999"));
+    assert_eq!(post("nope", json!({})).status, 404);
+
+    let f = post("forget", json!({"entity": "svc:auth"}));
+    assert_eq!(f.status, 200);
+    assert_eq!(http(p, "GET", "/api/node?id=svc:auth", &[], "").status, 422);
+}

@@ -8,6 +8,7 @@
 //! - [`git`]: flags facts stale when their source files change
 //! - [`mcp`]: synchronous stdio MCP server
 //! - [`hooks`]: Claude Code hook entry points
+//! - [`ui`]: local web UI to see and edit the graph (`cairn ui`)
 
 pub mod brief;
 pub mod config;
@@ -19,5 +20,13 @@ pub mod index;
 pub mod mcp;
 pub mod search;
 pub mod store;
+pub mod ui;
 pub mod util;
 pub mod vector;
+
+/// Log a line to stderr, ignoring write errors. Long-running paths (the MCP server,
+/// the UI, background threads) must never panic because a host closed stderr.
+pub fn log(msg: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr().lock(), "cairn: {msg}");
+}

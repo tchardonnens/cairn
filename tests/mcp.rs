@@ -376,3 +376,42 @@ fn never_stores_memory_inside_a_plugin_install() {
     );
     assert!(!plugin.join(".cairn").exists());
 }
+
+#[test]
+fn survives_a_closed_stderr() {
+    // Hosts may close the server's stderr. Logging must not take the server down
+    // (println!/eprintln! panic on a broken pipe).
+    let tmp = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cairn"))
+        .arg("serve")
+        .env("CAIRN_DB", tmp.path().join("g.db"))
+        .env("CAIRN_EMBED", "local")
+        .env("CAIRN_EMBED_MODEL", tmp.path().join("no-such-model")) // fails, and logs it
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stderr.take()); // close the read end: every stderr write now fails
+    let stdin = child.stdin.take().unwrap();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut c = Client {
+        child,
+        stdin,
+        stdout,
+        next_id: 1,
+    };
+    c.request("initialize", json!({"protocolVersion": "2025-06-18"}));
+    c.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})); // opens the store, logs
+    std::thread::sleep(std::time::Duration::from_millis(300)); // let the failing model load log too
+    let (out, err) = c.call(
+        "remember",
+        json!({"observations": [{"entity": "x", "text": "still here"}]}),
+    );
+    assert!(!err, "{out}");
+    let (out, _) = c.call("recall", json!({"query": "still here", "mode": "semantic"}));
+    assert!(
+        out.contains("unavailable") && out.contains("still here"),
+        "semantic reports why and falls back: {out}"
+    );
+}

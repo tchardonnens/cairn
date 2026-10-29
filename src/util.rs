@@ -221,6 +221,32 @@ const STOPWORDS: &[&str] = &[
     "an", "it", "its", "this", "that", "do", "we", "our", "my", "about", "from", "by", "as", "at",
 ];
 
+/// Decode `%XX` escapes (and `+` as space when `plus_as_space`, for query strings).
+/// Invalid escapes are kept literally; invalid UTF-8 is replaced.
+pub fn percent_decode(s: &str, plus_as_space: bool) -> String {
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2]))
+        {
+            out.push(h << 4 | l);
+            i += 3;
+            continue;
+        }
+        out.push(if plus_as_space && b[i] == b'+' {
+            b' '
+        } else {
+            b[i]
+        });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Rough token estimate used for context budgets.
 pub fn est_tokens(chars: usize) -> usize {
     chars.div_ceil(4)

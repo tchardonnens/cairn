@@ -1,0 +1,734 @@
+//! `cairn ui`: a small local web UI to see and edit the graph.
+//!
+//! One binary, no dependencies: a minimal HTTP/1.1 server on 127.0.0.1 serving an
+//! embedded page and a JSON API. Connection threads only parse and validate
+//! requests; a single worker thread owns the store, so the database is used exactly
+//! as in the MCP server. Edits go through the same tool code agents use.
+//!
+//! Security, since any web page can try to talk to localhost:
+//! - binds to 127.0.0.1 only;
+//! - rejects any `Host` other than 127.0.0.1/localhost on our port (DNS rebinding);
+//! - writes need `POST`, a JSON body and an `X-Cairn-Token` header holding a random
+//!   per-run token that only our own page can read (cross-site requests can neither
+//!   read it nor send a custom header without a CORS preflight we never answer);
+//! - a strict Content-Security-Policy, and the page renders all text as text.
+
+use crate::db::Result;
+use crate::embed::EmbedState;
+use crate::mcp::call_tool;
+use crate::search::{self, Filter, Mode, OneOrMany, SearchOpts};
+use crate::store::Store;
+use crate::util::percent_decode;
+use rusqlite::OptionalExtension;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::Duration;
+
+const INDEX_HTML: &str = include_str!("../ui/index.html");
+const APP_JS: &str = include_str!("../ui/app.js");
+const APP_CSS: &str = include_str!("../ui/app.css");
+
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+const DEFAULT_GRAPH_LIMIT: usize = 300;
+
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub query: HashMap<String, String>,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+pub struct Response {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    fn json(status: u16, v: Value) -> Self {
+        Self {
+            status,
+            content_type: "application/json; charset=utf-8",
+            body: v.to_string().into_bytes(),
+        }
+    }
+    fn error(status: u16, msg: impl Into<String>) -> Self {
+        Self::json(status, json!({"error": msg.into()}))
+    }
+    fn text(content_type: &'static str, body: &str) -> Self {
+        Self {
+            status: 200,
+            content_type,
+            body: body.as_bytes().to_vec(),
+        }
+    }
+}
+
+/// Per-run state of the UI server.
+pub struct UiState {
+    pub token: String,
+    pub port: u16,
+    pub db_path: PathBuf,
+    /// Writes made through the UI (our own commits don't change `data_version`).
+    writes: u64,
+}
+
+// ---------------------------------------------------------------- server
+
+/// Bind 127.0.0.1 on `port`, or the next free port above it (0 = any).
+pub fn bind(port: u16) -> std::io::Result<TcpListener> {
+    if port == 0 {
+        return TcpListener::bind(("127.0.0.1", 0));
+    }
+    let mut last = None;
+    for p in port..port.saturating_add(20) {
+        match TcpListener::bind(("127.0.0.1", p)) {
+            Ok(l) => return Ok(l),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("no free port")))
+}
+
+/// Serve until the process is stopped. `on_ready` gets the URL once listening.
+pub fn run(
+    mut store: Store,
+    listener: TcpListener,
+    db_path: PathBuf,
+    on_ready: impl FnOnce(&str),
+) -> std::io::Result<()> {
+    let port = listener.local_addr()?.port();
+    let mut state = UiState {
+        token: random_token(),
+        port,
+        db_path,
+        writes: 0,
+    };
+    let (tx, rx) = mpsc::channel::<(Request, mpsc::Sender<Response>)>();
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let _ = serve_connection(stream, port, &tx);
+            });
+        }
+    });
+
+    on_ready(&format!("http://127.0.0.1:{port}/"));
+    for (req, reply) in rx {
+        let resp = handle(&mut store, &mut state, &req);
+        let _ = reply.send(resp);
+    }
+    Ok(())
+}
+
+fn serve_connection(
+    mut stream: TcpStream,
+    port: u16,
+    tx: &mpsc::Sender<(Request, mpsc::Sender<Response>)>,
+) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let resp = match read_request(&mut stream) {
+        Ok(req) => match check_origin(&req, port) {
+            Err(r) => r,
+            Ok(()) => {
+                let (rtx, rrx) = mpsc::channel();
+                if tx.send((req, rtx)).is_err() {
+                    return Ok(());
+                }
+                rrx.recv()
+                    .unwrap_or_else(|_| Response::error(500, "server stopped"))
+            }
+        },
+        Err(r) => r,
+    };
+    write_response(&mut stream, &resp)
+}
+
+fn read_request(stream: &mut TcpStream) -> std::result::Result<Request, Response> {
+    let bad = |m: &str| Response::error(400, m);
+    let mut reader = BufReader::new(stream);
+    let mut head = Vec::new();
+    loop {
+        let mut line = Vec::new();
+        let n = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|_| bad("read error"))?;
+        if n == 0 {
+            return Err(bad("connection closed"));
+        }
+        head.extend_from_slice(&line);
+        if head.len() > MAX_HEADER_BYTES {
+            return Err(Response::error(431, "headers too large"));
+        }
+        if line == b"\r\n" || line == b"\n" {
+            break;
+        }
+    }
+    let head = String::from_utf8_lossy(&head);
+    let mut lines = head.lines();
+    let mut first = lines.next().unwrap_or("").split_whitespace();
+    let method = first.next().unwrap_or("").to_string();
+    let target = first.next().unwrap_or("/").to_string();
+    let mut headers = HashMap::new();
+    for l in lines {
+        if let Some((k, v)) = l.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    let len: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if len > MAX_BODY_BYTES {
+        return Err(Response::error(413, "body too large"));
+    }
+    let mut body = vec![0; len];
+    reader
+        .read_exact(&mut body)
+        .map_err(|_| bad("incomplete body"))?;
+    let (path, qs) = target.split_once('?').unwrap_or((&target, ""));
+    let query = qs
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            (percent_decode(k, true), percent_decode(v, true))
+        })
+        .collect();
+    Ok(Request {
+        method,
+        path: percent_decode(path, false),
+        query,
+        headers,
+        body,
+    })
+}
+
+/// Reject requests not addressed to us (DNS rebinding) and cross-origin writes.
+fn check_origin(req: &Request, port: u16) -> std::result::Result<(), Response> {
+    let ours = [
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        format!("[::1]:{port}"),
+    ];
+    let host = req
+        .headers
+        .get("host")
+        .map(|h| h.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !ours.contains(&host) {
+        return Err(Response::error(403, "unexpected Host header"));
+    }
+    if let Some(origin) = req.headers.get("origin")
+        && !ours
+            .iter()
+            .any(|o| origin.eq_ignore_ascii_case(&format!("http://{o}")))
+    {
+        return Err(Response::error(403, "cross-origin request refused"));
+    }
+    Ok(())
+}
+
+fn write_response(stream: &mut TcpStream, r: &Response) -> std::io::Result<()> {
+    let reason = match r.status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Content",
+        431 => "Request Header Fields Too Large",
+        _ => "Error",
+    };
+    let head = format!(
+        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\
+         Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
+         Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
+         connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n",
+        r.status,
+        r.content_type,
+        r.body.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(&r.body)?;
+    stream.flush()
+}
+
+fn random_token() -> String {
+    let mut bytes = [0u8; 16];
+    let ok = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    if !ok {
+        // RandomState is seeded from the OS's randomness on every platform.
+        use std::hash::{BuildHasher, Hasher};
+        for (i, chunk) in bytes.chunks_mut(8).enumerate() {
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_usize(i);
+            chunk.copy_from_slice(&h.finish().to_le_bytes());
+        }
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// ---------------------------------------------------------------- routing
+
+pub fn handle(store: &mut Store, st: &mut UiState, req: &Request) -> Response {
+    let r = match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => {
+            return Response {
+                status: 200,
+                content_type: "text/html; charset=utf-8",
+                body: INDEX_HTML.replace("{{TOKEN}}", &st.token).into_bytes(),
+            };
+        }
+        ("GET", "/app.js") => return Response::text("text/javascript; charset=utf-8", APP_JS),
+        ("GET", "/app.css") => return Response::text("text/css; charset=utf-8", APP_CSS),
+        ("GET", "/api/stats") => stats(store, st),
+        ("GET", "/api/version") => version(store, st),
+        ("GET", "/api/graph") => graph(store, &req.query),
+        ("GET", "/api/node") => node(store, req.query.get("id").map(String::as_str).unwrap_or("")),
+        ("GET", "/api/search") => search_api(store, &req.query),
+        ("GET", "/api/overview") => overview(store),
+        ("POST", p) if p.starts_with("/api/tool/") => {
+            return tool(store, st, req, &p["/api/tool/".len()..]);
+        }
+        (_, p) if p.starts_with("/api/") || p == "/" => {
+            return Response::error(405, "method not allowed");
+        }
+        _ => return Response::error(404, "not found"),
+    };
+    match r {
+        Ok(v) => Response::json(200, v),
+        Err(e) => Response::error(422, e.to_string()),
+    }
+}
+
+fn tool(store: &mut Store, st: &mut UiState, req: &Request, name: &str) -> Response {
+    if req.headers.get("x-cairn-token").map(String::as_str) != Some(st.token.as_str()) {
+        return Response::error(403, "missing or wrong X-Cairn-Token");
+    }
+    if !req
+        .headers
+        .get("content-type")
+        .is_some_and(|c| c.starts_with("application/json"))
+    {
+        return Response::error(415, "send application/json");
+    }
+    if !matches!(name, "remember" | "supersede" | "confirm" | "forget") {
+        return Response::error(404, format!("no tool `{name}`"));
+    }
+    let args: Value = match serde_json::from_slice(&req.body) {
+        Ok(v) => v,
+        Err(e) => return Response::error(400, format!("invalid JSON: {e}")),
+    };
+    match call_tool(store, name, &args) {
+        Ok(text) => {
+            st.writes += 1;
+            Response::json(200, json!({"text": text}))
+        }
+        Err(msg) => Response::error(422, msg),
+    }
+}
+
+// ---------------------------------------------------------------- endpoints
+
+fn version(store: &Store, st: &UiState) -> Result<Value> {
+    let dv: i64 = store
+        .conn
+        .query_row("PRAGMA data_version", [], |r| r.get(0))?;
+    Ok(json!({"version": format!("{dv}.{}", st.writes)}))
+}
+
+fn stats(store: &Store, st: &UiState) -> Result<Value> {
+    let s = store.stats()?;
+    let mut stmt = store.conn.prepare_cached(
+        "SELECT type, count(*) c FROM nodes GROUP BY type ORDER BY c DESC, type LIMIT 24",
+    )?;
+    let types: Vec<Value> = stmt
+        .query_map([], |r| {
+            Ok(json!({"type": r.get::<_, String>(0)?, "count": r.get::<_, i64>(1)?}))
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    let embed = match store.embed.state() {
+        EmbedState::Ready(m) => json!({"state": "ready", "model": m}),
+        EmbedState::Loading => json!({"state": "loading"}),
+        EmbedState::Off => json!({"state": "off"}),
+        EmbedState::Failed(why) => json!({"state": "failed", "error": why}),
+    };
+    Ok(json!({
+        "entities": s.nodes, "facts": s.observations, "relations": s.edges, "stale": s.stale,
+        "types": types, "embed": embed,
+        "project": store.root.display().to_string(), "db": st.db_path.display().to_string(),
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+fn filter_from_query(q: &HashMap<String, String>) -> Filter {
+    let get = |k: &str| {
+        q.get(k)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let types: Vec<String> = get("type")
+        .map(|t| {
+            t.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let flag = |k: &str| {
+        get(k).and_then(|v| match v.as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        })
+    };
+    Filter {
+        types: if types.is_empty() {
+            OneOrMany::None
+        } else {
+            OneOrMany::Many(types)
+        },
+        namespace: get("namespace"),
+        source: get("source"),
+        related_to: get("related_to"),
+        since: get("since"),
+        stale: flag("stale"),
+        pinned: flag("pinned"),
+    }
+}
+
+fn node_summary(store: &Store, id: &str) -> Result<Option<Value>> {
+    Ok(store
+        .conn
+        .prepare_cached(
+            "SELECT n.id, n.name, n.type, n.summary, n.pinned, n.updated_at,
+               (SELECT count(*) FROM observations o WHERE o.node_id = n.id AND o.valid_to IS NULL),
+               (SELECT count(*) FROM observations o WHERE o.node_id = n.id AND o.valid_to IS NULL AND o.stale = 1),
+               (SELECT count(*) FROM edges WHERE src = n.id AND valid_to IS NULL)
+             + (SELECT count(*) FROM edges WHERE dst = n.id AND valid_to IS NULL)
+             FROM nodes n WHERE n.id = ?1",
+        )?
+        .query_row([id], |r| {
+            Ok(json!({
+                "id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "type": r.get::<_, String>(2)?,
+                "summary": r.get::<_, Option<String>>(3)?, "pinned": r.get::<_, i64>(4)? != 0,
+                "updated_at": r.get::<_, i64>(5)?, "facts": r.get::<_, i64>(6)?,
+                "stale": r.get::<_, i64>(7)?, "degree": r.get::<_, i64>(8)?,
+            }))
+        })
+        .optional()?)
+}
+
+/// Bounded breadth-first neighborhood (cycle-safe: each entity is visited once).
+fn neighborhood(store: &Store, start: &str, depth: usize, cap: usize) -> Result<Vec<String>> {
+    let mut nb = store.conn.prepare_cached(
+        "SELECT dst FROM edges WHERE src = ?1 AND valid_to IS NULL
+         UNION SELECT src FROM edges WHERE dst = ?1 AND valid_to IS NULL LIMIT 60",
+    )?;
+    let mut order = vec![start.to_string()];
+    let mut seen: HashSet<String> = order.iter().cloned().collect();
+    let mut frontier = order.clone();
+    for _ in 0..depth {
+        let mut next = Vec::new();
+        for id in &frontier {
+            for n in nb.query_map([id], |r| r.get::<_, String>(0))? {
+                let n = n?;
+                if order.len() >= cap {
+                    return Ok(order);
+                }
+                if seen.insert(n.clone()) {
+                    order.push(n.clone());
+                    next.push(n);
+                }
+            }
+        }
+        frontier = next;
+    }
+    Ok(order)
+}
+
+fn graph(store: &Store, q: &HashMap<String, String>) -> Result<Value> {
+    let limit = q
+        .get("limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_GRAPH_LIMIT)
+        .clamp(1, 2000);
+    let filter = filter_from_query(q);
+    let mut ids: Vec<String> = if let Some(focus) = q.get("focus").filter(|f| !f.is_empty()) {
+        let id = store
+            .resolve(focus)?
+            .ok_or_else(|| format!("unknown entity `{focus}`"))?;
+        let depth = q
+            .get("depth")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2)
+            .min(3);
+        neighborhood(store, &id, depth, limit)?
+    } else if !filter.is_empty() {
+        search::list(store, &filter, limit)?.0
+    } else {
+        store
+            .conn
+            .prepare_cached("SELECT id FROM nodes ORDER BY pinned DESC, access_count DESC, updated_at DESC LIMIT ?1")?
+            .query_map([limit as i64], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?
+    };
+    // Entities the page asked to keep visible (search results, selection).
+    if let Some(inc) = q.get("include") {
+        for raw in inc
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(200)
+        {
+            if let Some(id) = store.resolve(raw)?
+                && !ids.contains(&id)
+            {
+                ids.push(id);
+            }
+        }
+    }
+    let set: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let mut nodes = Vec::with_capacity(ids.len());
+    for id in &ids {
+        if let Some(n) = node_summary(store, id)? {
+            nodes.push(n);
+        }
+    }
+    let mut edges = Vec::new();
+    let mut stmt = store
+        .conn
+        .prepare_cached("SELECT rel, dst, stale FROM edges WHERE src = ?1 AND valid_to IS NULL")?;
+    for id in &ids {
+        for row in stmt.query_map([id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)? != 0,
+            ))
+        })? {
+            let (rel, dst, stale) = row?;
+            if set.contains(dst.as_str()) {
+                edges.push(json!({"src": id, "rel": rel, "dst": dst, "stale": stale}));
+            }
+        }
+    }
+    let total: i64 = store
+        .conn
+        .query_row("SELECT count(*) FROM nodes", [], |r| r.get(0))?;
+    Ok(json!({"nodes": nodes, "edges": edges, "total": total}))
+}
+
+fn node(store: &Store, raw: &str) -> Result<Value> {
+    let id = store
+        .resolve(raw)?
+        .ok_or_else(|| format!("unknown entity `{raw}`"))?;
+    let mut n = node_summary(store, &id)?.ok_or("entity vanished")?;
+    let conn = &store.conn;
+    let aliases: Vec<String> = conn
+        .prepare_cached("SELECT alias FROM aliases WHERE node_id = ?1 ORDER BY alias")?
+        .query_map([&id], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    let facts: Vec<Value> = conn
+        .prepare_cached(
+            "SELECT id, text, source, stale, created_at FROM observations
+             WHERE node_id = ?1 AND valid_to IS NULL ORDER BY created_at DESC, id DESC",
+        )?
+        .query_map([&id], |r| {
+            Ok(json!({"id": r.get::<_, i64>(0)?, "text": r.get::<_, String>(1)?, "source": r.get::<_, Option<String>>(2)?,
+                      "stale": r.get::<_, i64>(3)? != 0, "created_at": r.get::<_, i64>(4)?}))
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    let history: Vec<Value> = conn
+        .prepare_cached(
+            "SELECT id, text, valid_to, superseded_by FROM observations
+             WHERE node_id = ?1 AND valid_to IS NOT NULL ORDER BY valid_to DESC, id DESC LIMIT 20",
+        )?
+        .query_map([&id], |r| {
+            Ok(json!({"id": r.get::<_, i64>(0)?, "text": r.get::<_, String>(1)?, "retired_at": r.get::<_, i64>(2)?,
+                      "replaced_by": r.get::<_, Option<i64>>(3)?}))
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    let rel = |sql: &str| -> Result<Vec<Value>> {
+        Ok(conn
+            .prepare_cached(sql)?
+            .query_map([&id], |r| {
+                Ok(json!({"rel": r.get::<_, String>(0)?, "id": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?,
+                          "type": r.get::<_, String>(3)?, "stale": r.get::<_, i64>(4)? != 0, "source": r.get::<_, Option<String>>(5)?}))
+            })?
+            .collect::<std::result::Result<_, _>>()?)
+    };
+    let outgoing = rel(
+        "SELECT e.rel, e.dst, n.name, n.type, e.stale, e.source FROM edges e JOIN nodes n ON n.id = e.dst
+         WHERE e.src = ?1 AND e.valid_to IS NULL ORDER BY e.rel, n.name",
+    )?;
+    let incoming = rel(
+        "SELECT e.rel, e.src, n.name, n.type, e.stale, e.source FROM edges e JOIN nodes n ON n.id = e.src
+         WHERE e.dst = ?1 AND e.valid_to IS NULL ORDER BY e.rel, n.name",
+    )?;
+    let created: i64 =
+        conn.query_row("SELECT created_at FROM nodes WHERE id = ?1", [&id], |r| {
+            r.get(0)
+        })?;
+    let obj = n.as_object_mut().expect("object");
+    obj.insert("aliases".into(), json!(aliases));
+    obj.insert("created_at".into(), json!(created));
+    obj.insert("fact_list".into(), json!(facts));
+    obj.insert("history".into(), json!(history));
+    obj.insert("outgoing".into(), json!(outgoing));
+    obj.insert("incoming".into(), json!(incoming));
+    Ok(n)
+}
+
+fn search_api(store: &Store, q: &HashMap<String, String>) -> Result<Value> {
+    let query = q
+        .get("q")
+        .map(String::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let filter = filter_from_query(q);
+    let mode: Mode = match q.get("mode").map(String::as_str).unwrap_or("hybrid") {
+        "exact" => Mode::Exact,
+        "keyword" => Mode::Keyword,
+        "semantic" => Mode::Semantic,
+        _ => Mode::Hybrid,
+    };
+    let limit = q
+        .get("limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(25usize)
+        .clamp(1, 100);
+    let hits = search::search(
+        store,
+        &query,
+        &SearchOpts {
+            mode,
+            limit,
+            filter: &filter,
+            case_sensitive: false,
+        },
+    )?;
+    let mut text = store
+        .conn
+        .prepare_cached("SELECT text FROM observations WHERE id = ?1")?;
+    let mut results = Vec::new();
+    for (id, score) in &hits.seeds {
+        let Some(mut n) = node_summary(store, id)? else {
+            continue;
+        };
+        let matched: Vec<Value> = hits
+            .matched
+            .get(id)
+            .map(|ids| {
+                ids.iter()
+                    .take(3)
+                    .filter_map(|f| {
+                        text.query_row([f], |r| r.get::<_, String>(0))
+                            .ok()
+                            .map(|t| json!({"id": f, "text": t}))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let o = n.as_object_mut().expect("object");
+        o.insert("score".into(), json!(score));
+        o.insert("matched".into(), json!(matched));
+        results.push(n);
+    }
+    Ok(json!({"results": results, "notes": hits.notes, "suggestions": hits.suggestions}))
+}
+
+fn overview(store: &Store) -> Result<Value> {
+    let conn = &store.conn;
+    let stale: Vec<Value> = conn
+        .prepare_cached(
+            "SELECT o.id, o.node_id, n.name, o.text, o.source FROM observations o INDEXED BY obs_stale
+             JOIN nodes n ON n.id = o.node_id WHERE o.valid_to IS NULL AND o.stale = 1
+             ORDER BY o.created_at DESC LIMIT 20",
+        )?
+        .query_map([], |r| {
+            Ok(json!({"id": r.get::<_, i64>(0)?, "entity": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?,
+                      "text": r.get::<_, String>(3)?, "source": r.get::<_, Option<String>>(4)?}))
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    let recent: Vec<Value> = conn
+        .prepare_cached("SELECT id, name, type, updated_at FROM nodes ORDER BY updated_at DESC LIMIT 12")?
+        .query_map([], |r| {
+            Ok(json!({"id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "type": r.get::<_, String>(2)?,
+                      "updated_at": r.get::<_, i64>(3)?}))
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    Ok(json!({"stale": stale, "recent": recent}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(method: &str, path: &str, headers: &[(&str, &str)]) -> Request {
+        Request {
+            method: method.into(),
+            path: path.into(),
+            query: HashMap::new(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            body: vec![],
+        }
+    }
+
+    #[test]
+    fn origin_checks() {
+        let ok = req("GET", "/", &[("host", "127.0.0.1:7878")]);
+        assert!(check_origin(&ok, 7878).is_ok());
+        assert!(check_origin(&req("GET", "/", &[("host", "localhost:7878")]), 7878).is_ok());
+        assert!(
+            check_origin(&req("GET", "/", &[("host", "evil.example:7878")]), 7878).is_err(),
+            "DNS rebinding"
+        );
+        assert!(check_origin(&req("GET", "/", &[("host", "127.0.0.1:9999")]), 7878).is_err());
+        assert!(check_origin(&req("GET", "/", &[]), 7878).is_err());
+        let xo = req(
+            "POST",
+            "/api/tool/forget",
+            &[
+                ("host", "127.0.0.1:7878"),
+                ("origin", "https://evil.example"),
+            ],
+        );
+        assert!(check_origin(&xo, 7878).is_err());
+        let same = req(
+            "POST",
+            "/api/tool/forget",
+            &[
+                ("host", "127.0.0.1:7878"),
+                ("origin", "http://127.0.0.1:7878"),
+            ],
+        );
+        assert!(check_origin(&same, 7878).is_ok());
+    }
+
+    #[test]
+    fn tokens_are_random_hex() {
+        let a = random_token();
+        assert_eq!(a.len(), 32);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, random_token());
+    }
+}
