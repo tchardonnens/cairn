@@ -195,7 +195,28 @@ async function poll() {
 // ------------------------------------------------------------------ layout
 
 function radius(n) {
-  return Math.min(28, 11 + 2.6 * Math.sqrt(n.degree) + Math.min(4, Math.sqrt(n.facts)));
+  return Math.min(21, 8.5 + 2 * Math.sqrt(n.degree) + Math.min(3, Math.sqrt(n.facts)));
+}
+
+// Titles live in map units, like the badges: they scale with zoom, so the layout can
+// reserve room for them once and every title fits at any zoom.
+const LABEL_SIZE = 12;   // font size at zoom 1
+const LABEL_GAP = 4;     // between badge and title
+const LABEL_LINE = 15;   // title line height
+const MIN_TITLE_PX = 9;  // fitting the view never makes titles smaller than this
+const BOX_PAD = 8;       // minimum clear space between two entities' boxes
+
+function labelText(n) {
+  return n.name.length > 34 ? n.name.slice(0, 33) + '…' : n.name;
+}
+
+/** Each entity's footprint: its badge plus its title, as a box around (x, y). */
+function measure(n) {
+  ctx.font = `600 ${LABEL_SIZE}px ${T.font}`;
+  const w = ctx.measureText(labelText(n)).width;
+  n.hw = Math.max(n.r, w / 2 + 2);             // half width
+  n.up = n.r;                                  // extent above the centre
+  n.down = n.r + LABEL_GAP + LABEL_LINE;       // extent below (badge, then title)
 }
 
 function setGraph(data) {
@@ -215,6 +236,7 @@ function setGraph(data) {
   const fresh = [];
   for (const n of nodes) {
     n.r = radius(n);
+    measure(n);
     if (Number.isFinite(n.x)) continue;
     fresh.push(n);
     const nb = [...G.adj.get(n.id)].map((id) => G.byId.get(id)).find((m) => Number.isFinite(m.x));
@@ -233,6 +255,7 @@ function setGraph(data) {
     if (firstLoad) refitWhenSettled = true;
     if (firstLoad) {
       for (let i = 0; i < 160 && G.alpha > 0; i++) tick(); // settle before the first frame
+      settleOverlaps();
       fit(false);
     }
     if (reduceMotion.matches) { while (G.alpha > 0) tick(); if (firstLoad) { refitWhenSettled = false; fit(false); } }
@@ -242,6 +265,7 @@ function setGraph(data) {
 
 function tick() {
   const N = G.nodes, a = G.alpha;
+  const gy = 5 * Math.min(2, Math.max(0.6, (V.w || 1) / (V.h || 1)));
   for (let i = 0; i < N.length; i++) {
     const p = N[i];
     for (let j = i + 1; j < N.length; j++) {
@@ -250,27 +274,69 @@ function tick() {
       if (d2 > 250000) continue;
       if (d2 < 1) { dx = rand(p.id + q.id) - 0.5; dy = rand(q.id + p.id) - 0.5; d2 = 1; }
       const d = Math.sqrt(d2);
-      const min = p.r + q.r + 14;
-      const f = (1600 / d2 + (d < min ? (min - d) * 0.5 : 0)) * a;
+      const f = (1100 / d2) * a;
       const fx = (dx / d) * f, fy = (dy / d) * f;
       p.vx -= fx; p.vy -= fy; q.vx += fx; q.vy += fy;
     }
   }
+  separate(0.6);
   for (const e of G.edges) {
     const p = e.s, q = e.t;
     const dx = q.x - p.x, dy = q.y - p.y, d = Math.hypot(dx, dy) || 1;
-    const f = (d - (66 + p.r + q.r)) * 0.035 * a;
+    const f = (d - (44 + p.r + q.r)) * 0.035 * a;
     const fx = (dx / d) * f, fy = (dy / d) * f;
     p.vx += fx; p.vy += fy; q.vx -= fx; q.vy -= fy;
   }
   for (const n of N) {
-    n.vx -= n.x * 0.008 * a; n.vy -= n.y * 0.008 * a;
+    // Titles are wide and short, so overlaps mostly push entities apart vertically. Pull
+    // harder vertically, scaled to the view's shape, so the map spreads out sideways.
+    n.vx -= n.x * 0.008 * a; n.vy -= n.y * 0.008 * gy * a;
     if (n.fx != null) { n.x = n.fx; n.y = n.fy; n.vx = n.vy = 0; continue; }
     n.vx *= 0.62; n.vy *= 0.62;
     n.x += n.vx; n.y += n.vy;
   }
   G.alpha *= 0.982;
-  if (G.alpha < 0.008) G.alpha = 0;
+  if (G.alpha < 0.008) {
+    G.alpha = 0;
+    settleOverlaps(); // leave no title overlapping
+  }
+}
+
+/** Separate until no boxes overlap (bounded: a held entity can make it impossible). */
+function settleOverlaps() {
+  for (let i = 0; i < 400 && separate(1) > 0; i++);
+}
+
+/**
+ * Push apart every pair of entities whose boxes (badge plus title, plus padding)
+ * overlap, along the axis where they overlap least. A held (dragged) entity stays put
+ * and the other one moves the whole way. Returns how many pairs overlapped.
+ */
+function separate(strength) {
+  const N = G.nodes;
+  let overlaps = 0;
+  for (let i = 0; i < N.length; i++) {
+    const p = N[i];
+    for (let j = i + 1; j < N.length; j++) {
+      const q = N[j];
+      const ox = Math.min(p.x + p.hw, q.x + q.hw) - Math.max(p.x - p.hw, q.x - q.hw) + BOX_PAD;
+      if (ox <= 0) continue;
+      const oy = Math.min(p.y + p.down, q.y + q.down) - Math.max(p.y - p.up, q.y - q.up) + BOX_PAD;
+      if (oy <= 0) continue;
+      overlaps++;
+      const pFixed = p.fx != null, qFixed = q.fx != null;
+      if (pFixed && qFixed) continue;
+      const share = pFixed || qFixed ? 1 : 0.5;
+      // Compare box centres, not node centres: titles hang below the badges.
+      const pc = p.y + (p.down - p.up) / 2, qc = q.y + (q.down - q.up) / 2;
+      let mx = 0, my = 0;
+      if (ox < oy) mx = (p.x < q.x || (p.x === q.x && p.id < q.id) ? -1 : 1) * ox * strength;
+      else my = (pc < qc || (pc === qc && p.id < q.id) ? -1 : 1) * oy * strength;
+      if (!pFixed) { p.x += mx * share; p.y += my * share; }
+      if (!qFixed) { q.x -= mx * share; q.y -= my * share; }
+    }
+  }
+  return overlaps;
 }
 
 // ------------------------------------------------------------------ view
@@ -294,9 +360,12 @@ function fit(animate = true) {
   const ns = G.nodes.filter(visible);
   if (!ns.length || !V.w) return;
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  for (const n of ns) { x0 = Math.min(x0, n.x - n.r); y0 = Math.min(y0, n.y - n.r); x1 = Math.max(x1, n.x + n.r); y1 = Math.max(y1, n.y + n.r); }
+  for (const n of ns) { x0 = Math.min(x0, n.x - n.hw); y0 = Math.min(y0, n.y - n.up - 8); x1 = Math.max(x1, n.x + n.hw); y1 = Math.max(y1, n.y + n.down); }
   const top = 56, bottom = 96, side = 40;
-  const k = Math.max(0.15, Math.min(2, (V.w - 2 * side) / Math.max(1, x1 - x0), (V.h - top - bottom) / Math.max(1, y1 - y0)));
+  // Fit everything, but never so small that titles become unreadable: past that point,
+  // stay readable and centred, and let the person pan to the rest.
+  const kRead = MIN_TITLE_PX / LABEL_SIZE;
+  const k = Math.max(kRead, Math.min(2, (V.w - 2 * side) / Math.max(1, x1 - x0), (V.h - top - bottom) / Math.max(1, y1 - y0)));
   // Centre the bounds in the free band, not in the whole canvas.
   const bandCenter = top + (V.h - top - bottom) / 2;
   glide((x0 + x1) / 2, (y0 + y1) / 2 - (bandCenter - V.h / 2) / k, k, animate);
@@ -523,9 +592,14 @@ function draw() {
   drawLabels(sel, near, faded);
 }
 
+let labelsDrawn = 0; // for tests and debugging
+
 function drawLabels(sel, near, faded) {
   const c = ctx;
-  const all = V.k >= 1.25;
+  // Titles scale with the map, so the room the layout reserved for them always fits.
+  // Zoomed out too far to read, only the entities that matter right now keep a title.
+  const px = Math.min(14, LABEL_SIZE * V.k); // capped: smaller than the reserved room is fine
+  const readable = px >= 6.5;
   const want = [];
   for (const n of G.nodes) {
     if (!visible(n)) continue;
@@ -535,27 +609,30 @@ function drawLabels(sel, near, faded) {
     else if (UI.matches && UI.matches.has(n.id)) p = 4;
     else if (near && near.has(n.id)) p = 3;
     else if (n.pinned) p = 2;
-    else if (all || n.degree >= 4) p = 1;
-    else continue;
+    if (!readable && p < 2) continue;
     want.push([p, n]);
   }
-  want.sort((a, b) => b[0] - a[0] || b[1].degree - a[1].degree);
+  want.sort((a, b) => b[0] - a[0]);
   const boxes = [];
   c.textAlign = 'center';
   c.textBaseline = 'top';
   c.lineJoin = 'round';
+  labelsDrawn = 0;
   for (const [p, n] of want) {
     const [sx, sy] = toScreen(n.x, n.y);
-    if (sx < -100 || sx > V.w + 100 || sy < -40 || sy > V.h + 40) continue;
-    const size = p >= 5 ? 14 : 12.5;
+    if (sx < -200 || sx > V.w + 200 || sy < -60 || sy > V.h + 60) continue;
+    const size = readable ? px : 11;
     c.font = `${p >= 5 ? 600 : 400} ${size}px ${T.font}`;
-    const text = n.name.length > 34 ? n.name.slice(0, 33) + '…' : n.name;
-    const w = c.measureText(text).width, y = sy + n.r * V.k + 5;
+    const text = labelText(n);
+    const w = c.measureText(text).width;
+    const y = sy + (n.r + LABEL_GAP) * V.k;
     const box = [sx - w / 2 - 3, y - 1, sx + w / 2 + 3, y + size + 2];
-    if (p < 5 && boxes.some((b) => box[0] < b[2] && box[2] > b[0] && box[1] < b[3] && box[3] > b[1])) continue;
+    // The layout keeps readable titles apart; tiny fallback titles may still collide.
+    if (!readable && p < 5 && boxes.some((b) => box[0] < b[2] && box[2] > b[0] && box[1] < b[3] && box[3] > b[1])) continue;
     boxes.push(box);
+    labelsDrawn++;
     c.globalAlpha = faded(n) && p < 3 ? 0.35 : 1;
-    c.strokeStyle = T.mist; c.lineWidth = 4; c.strokeText(text, sx, y);
+    c.strokeStyle = T.mist; c.lineWidth = Math.max(2.5, size * 0.32); c.strokeText(text, sx, y);
     c.fillStyle = T.ink; c.fillText(text, sx, y);
   }
   // Relation names along the selected entity's trails.
