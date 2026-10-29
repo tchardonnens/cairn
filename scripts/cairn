@@ -13,16 +13,41 @@ for c in "$CAIRN_BIN" "$DATA/bin/cairn" "$ROOT/target/release/cairn" "$(command 
   fi
 done
 
-# No binary. Hooks must never break the session, so they exit 0 quietly.
+# No binary yet: build it once, in the background, into the plugin's data dir.
+#
+# The build runs in its own session. Hosts kill the server's whole process group
+# when the server exits (which it does right below), and the build must outlive that.
+# The lock records the builder's PID, so a build killed anyway (reboot, OOM) doesn't
+# leave a lock that blocks every later attempt.
+start_build() {
+  LOCK="$DATA/build.lock"
+  if [ -d "$LOCK" ]; then
+    pid=$(cat "$LOCK/pid" 2>/dev/null)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      return 0 # a build is running
+    fi
+    # No PID yet means another launcher created the lock a moment ago.
+    if [ -z "$pid" ] && [ -n "$(find "$LOCK" -maxdepth 0 -mmin -1 2>/dev/null)" ]; then
+      return 0
+    fi
+    rm -rf "$LOCK" # stale: its builder is gone
+  fi
+  mkdir "$LOCK" 2>/dev/null || return 0
+  script='cargo install --path "$1" --root "$2" --locked; s=$?; rm -rf "$3"; exit $s'
+  if command -v setsid >/dev/null 2>&1; then
+    setsid sh -c "$script" cairn-build "$ROOT" "$DATA" "$LOCK" </dev/null >"$DATA/build.log" 2>&1 &
+  elif command -v perl >/dev/null 2>&1; then
+    perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' sh -c "$script" cairn-build "$ROOT" "$DATA" "$LOCK" </dev/null >"$DATA/build.log" 2>&1 &
+  else
+    nohup sh -c "$script" cairn-build "$ROOT" "$DATA" "$LOCK" </dev/null >"$DATA/build.log" 2>&1 &
+  fi
+  echo $! >"$LOCK/pid"
+}
+
+# Hooks must never break the session, so they exit 0 quietly.
 if command -v cargo >/dev/null 2>&1; then
   mkdir -p "$DATA"
-  LOCK="$DATA/build.lock"
-  if mkdir "$LOCK" 2>/dev/null; then
-    (
-      cargo install --path "$ROOT" --root "$DATA" --locked >"$DATA/build.log" 2>&1
-      rmdir "$LOCK"
-    ) </dev/null >/dev/null 2>&1 &
-  fi
+  start_build
   if [ "$1" = "hook" ] && [ "$2" = "session-start" ]; then
     printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"cairn (project memory) is compiling for the first time; its tools will be available in the next session."}}'
   fi
