@@ -1,20 +1,28 @@
 //! Graph operations: write (remember / supersede / forget / confirm) and read (recall).
 
 use crate::db::Result;
-use crate::util::{est_tokens, fts_tokens, norm_text, now, slug_id, slug_rel, source_path};
+use crate::embed::{EmbedHandle, EmbedState};
+use crate::index::index_row;
+use crate::search::{self, Allowed, Filter, Mode, SearchOpts};
+use crate::util::{est_tokens, norm_text, now, slug_id, slug_rel, source_path};
+use crate::vector::VecIndex;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::path::PathBuf;
-
-/// Above this many full-text matches, a term or query is treated as too common to rank exhaustively.
-const COMMON: i64 = 2000;
+use std::sync::mpsc::Sender;
 
 pub struct Store {
     pub conn: Connection,
     /// Project root, used to turn absolute source paths into repo-relative ones.
     pub root: PathBuf,
+    /// Embedding model; may still be loading, or off.
+    pub embed: EmbedHandle,
+    /// Vector index, loaded on the first semantic query and refreshed incrementally.
+    vindex: RefCell<Option<VecIndex>>,
+    /// Wakes the background embedding worker after writes.
+    notify: Option<Sender<()>>,
 }
 
 // ---------------------------------------------------------------- inputs
@@ -97,11 +105,14 @@ impl RememberReport {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct RecallOpts {
     pub depth: u8,
     pub limit: usize,
     pub budget_tokens: usize,
+    pub mode: Mode,
+    pub filter: Filter,
+    pub case_sensitive: bool,
 }
 
 impl Default for RecallOpts {
@@ -110,6 +121,9 @@ impl Default for RecallOpts {
             depth: 1,
             limit: 6,
             budget_tokens: 1500,
+            mode: Mode::Hybrid,
+            filter: Filter::default(),
+            case_sensitive: false,
         }
     }
 }
@@ -126,7 +140,102 @@ pub struct Stats {
 
 impl Store {
     pub fn new(conn: Connection, root: PathBuf) -> Self {
-        Self { conn, root }
+        Self {
+            conn,
+            root,
+            embed: EmbedHandle::off(),
+            vindex: RefCell::new(None),
+            notify: None,
+        }
+    }
+
+    pub fn with_embedder(mut self, embed: EmbedHandle) -> Self {
+        self.embed = embed;
+        self
+    }
+
+    pub fn with_notify(mut self, tx: Sender<()>) -> Self {
+        self.notify = Some(tx);
+        self
+    }
+
+    /// Set or clear a row's searchable text, keeping the in-memory vector index in sync.
+    fn set_text(&self, rowid: i64, body: Option<&str>) -> Result<()> {
+        if index_row(&self.conn, rowid, body)?
+            && let Some(v) = self.vindex.borrow_mut().as_mut()
+        {
+            v.remove(rowid);
+        }
+        Ok(())
+    }
+
+    fn after_write(&self) {
+        if let Some(tx) = &self.notify {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Embed every queued row now, on this connection (CLI, tests). Returns rows embedded.
+    pub fn embed_pending(&self) -> Result<usize> {
+        match self.embed.get() {
+            Some(e) => crate::embed::drain_pending(&self.conn, e.as_ref()),
+            None => Ok(0),
+        }
+    }
+
+    /// Nearest rows to `query` by embedding. `Ok(Err(reason))` when the semantic channel
+    /// can't run: "off", "warming up", or "unavailable: …".
+    pub fn semantic_hits(
+        &self,
+        query: &str,
+        k: usize,
+        allowed: Option<&Allowed>,
+    ) -> Result<std::result::Result<Vec<i64>, String>> {
+        let e = match self.embed.state() {
+            EmbedState::Ready(_) => self.embed.get().expect("ready"),
+            EmbedState::Loading => return Ok(Err("warming up (model loading)".into())),
+            EmbedState::Off => return Ok(Err("off".into())),
+            EmbedState::Failed(why) => return Ok(Err(format!("unavailable: {why}"))),
+        };
+        {
+            let mut slot = self.vindex.borrow_mut();
+            let fresh = match slot.as_mut() {
+                Some(v) => v.refresh(&self.conn)?,
+                None => false,
+            };
+            if !fresh {
+                *slot = VecIndex::load(&self.conn)?;
+            }
+        }
+        let slot = self.vindex.borrow();
+        let Some(idx) = slot.as_ref().filter(|v| !v.is_empty()) else {
+            return Ok(Err("warming up (nothing embedded yet)".into()));
+        };
+        let q = match e.embed(&[query.to_string()]) {
+            Ok(mut v) => v.pop().unwrap_or_default(),
+            Err(err) => return Ok(Err(format!("unavailable: {err}"))),
+        };
+        let allow_fn = |r: i64| allowed.is_none_or(|a| a.maybe_admits(r));
+        let hits = idx.search(
+            &q,
+            k,
+            if allowed.is_some() {
+                Some(&allow_fn)
+            } else {
+                None
+            },
+        );
+        // Keep only meaningfully similar rows: an absolute floor, and within reach of the best.
+        let floor: f32 = std::env::var("CAIRN_MIN_SIM")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.3);
+        let top = hits.first().map(|h| h.1).unwrap_or(0.0);
+        Ok(Ok(hits
+            .into_iter()
+            .filter(|(_, s)| *s >= floor && *s >= top * 0.6)
+            .map(|(r, _)| r)
+            .collect()))
     }
 
     // ----- resolution
@@ -155,7 +264,7 @@ impl Store {
         Ok(stmt.query_row([&id], |r| r.get(0)).optional()?)
     }
 
-    fn node_rowid(&self, id: &str) -> Result<i64> {
+    pub(crate) fn node_rowid(&self, id: &str) -> Result<i64> {
         Ok(self
             .conn
             .prepare_cached("SELECT rowid FROM nodes WHERE id = ?1")?
@@ -180,14 +289,7 @@ impl Store {
             summary.unwrap_or_default(),
             aliases.join(" ")
         );
-        let frow = rowid * 2;
-        self.conn
-            .prepare_cached("DELETE FROM fts WHERE rowid = ?1")?
-            .execute([frow])?;
-        self.conn
-            .prepare_cached("INSERT INTO fts(rowid, body) VALUES (?1, ?2)")?
-            .execute(params![frow, body])?;
-        Ok(())
+        self.set_text(rowid * 2, Some(&body))
     }
 
     fn add_alias(&self, alias: &str, node_id: &str) -> Result<()> {
@@ -322,9 +424,7 @@ impl Store {
             return Ok(None);
         }
         let id = self.conn.last_insert_rowid();
-        self.conn
-            .prepare_cached("INSERT INTO fts(rowid, body) VALUES (?1, ?2)")?
-            .execute(params![id * 2 + 1, text])?;
+        self.set_text(id * 2 + 1, Some(text))?;
         self.touch(node_id, t)?;
         Ok(Some(id))
     }
@@ -370,7 +470,7 @@ impl Store {
             return Err("nothing to remember: pass entities, observations and/or relations".into());
         }
         let mut report = RememberReport::default();
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::db::write_tx(&self.conn)?;
         for e in &input.entities {
             let (_, created) = self.upsert_entity(e)?;
             if created {
@@ -396,6 +496,7 @@ impl Store {
             }
         }
         tx.commit()?;
+        self.after_write();
         Ok(report)
     }
 
@@ -406,7 +507,7 @@ impl Store {
         new_text: Option<&str>,
         source: Option<&str>,
     ) -> Result<String> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::db::write_tx(&self.conn)?;
         let row: Option<(String, Option<String>)> = self
             .conn
             .query_row(
@@ -423,8 +524,7 @@ impl Store {
             "UPDATE observations SET valid_to = ?2 WHERE id = ?1",
             params![id, t],
         )?;
-        self.conn
-            .execute("DELETE FROM fts WHERE rowid = ?1", [id * 2 + 1])?;
+        self.set_text(id * 2 + 1, None)?;
         let msg = match new_text.map(str::trim).filter(|s| !s.is_empty()) {
             Some(txt) => {
                 let src = source.or(old_source.as_deref());
@@ -446,6 +546,7 @@ impl Store {
         };
         self.touch(&node, t)?;
         tx.commit()?;
+        self.after_write();
         Ok(msg)
     }
 
@@ -472,14 +573,17 @@ impl Store {
         let id = self
             .resolve(reference)?
             .ok_or_else(|| format!("unknown entity `{reference}`"))?;
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::db::write_tx(&self.conn)?;
         let rowid = self.node_rowid(&id)?;
-        self.conn.execute(
-            "DELETE FROM fts WHERE rowid IN (SELECT id * 2 + 1 FROM observations WHERE node_id = ?1)",
-            [&id],
-        )?;
-        self.conn
-            .execute("DELETE FROM fts WHERE rowid = ?1", [rowid * 2])?;
+        let fact_ids: Vec<i64> = self
+            .conn
+            .prepare("SELECT id FROM observations WHERE node_id = ?1 AND valid_to IS NULL")?
+            .query_map([&id], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        for f in fact_ids {
+            self.set_text(f * 2 + 1, None)?;
+        }
+        self.set_text(rowid * 2, None)?;
         let n_obs: i64 = self.conn.query_row(
             "SELECT count(*) FROM observations WHERE node_id = ?1",
             [&id],
@@ -494,9 +598,8 @@ impl Store {
     }
 
     pub fn forget_observation(&mut self, id: i64) -> Result<String> {
-        let tx = self.conn.unchecked_transaction()?;
-        self.conn
-            .execute("DELETE FROM fts WHERE rowid = ?1", [id * 2 + 1])?;
+        let tx = crate::db::write_tx(&self.conn)?;
+        self.set_text(id * 2 + 1, None)?;
         let n = self
             .conn
             .execute("DELETE FROM observations WHERE id = ?1", [id])?;
@@ -509,7 +612,7 @@ impl Store {
 
     /// Mark facts as re-verified (clears the stale flag).
     pub fn confirm(&mut self, ids: &[i64]) -> Result<usize> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::db::write_tx(&self.conn)?;
         let mut n = 0;
         {
             let mut stmt = self
@@ -544,33 +647,24 @@ impl Store {
         let limit = opts.limit.clamp(1, 25);
         let budget_chars = opts.budget_tokens.clamp(200, 20_000) * 4;
 
-        // 1. Seeds: exact id/alias match, then full-text hits on entities and facts.
-        let mut score: HashMap<String, f64> = HashMap::new();
-        let mut matched_obs: HashMap<String, Vec<i64>> = HashMap::new();
-        let exact = self.resolve(query)?;
-        // A bare id or alias ("svc:auth") is a lookup, not a search: skip full-text.
-        let lookup_only = exact.is_some() && !query.trim().contains(char::is_whitespace);
-        if let Some(id) = exact {
-            score.insert(id, 1000.0);
+        // 1. Seeds from hybrid retrieval (exact, keyword, semantic; metadata-filtered).
+        let hits = search::search(
+            self,
+            query,
+            &SearchOpts {
+                mode: opts.mode,
+                limit,
+                filter: &opts.filter,
+                case_sensitive: opts.case_sensitive,
+            },
+        )?;
+        if hits.seeds.is_empty() {
+            return self.no_match(query, &opts, &hits);
         }
-        if let Some(toks) = fts_tokens(query).filter(|_| !lookup_only) {
-            let mut seen_rows = std::collections::HashSet::new();
-            // Entries containing every term: precise, and cheap to rank.
-            let all = self.fts_hits(&toks.join(" AND "))?;
-            self.absorb_hits(all, 2.0, &mut seen_rows, &mut score, &mut matched_obs)?;
-            // Too few? Widen to any term, minus terms so common that ranking them is noise.
-            if toks.len() > 1 && score.len() < limit {
-                let selective = self.selective_terms(&toks)?;
-                let any = self.fts_hits(&selective.join(" OR "))?;
-                self.absorb_hits(any, 1.0, &mut seen_rows, &mut score, &mut matched_obs)?;
-            }
-        }
-        if score.is_empty() {
-            return self.no_match(query);
-        }
-        let mut seeds: Vec<(String, f64)> = score.into_iter().collect();
-        seeds.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        seeds.truncate(limit);
+        let seeds = hits.seeds.clone();
+        let matched_obs = &hits.matched;
+        // Filtered listings stay focused: no neighborhood expansion.
+        let depth = if query.trim().is_empty() { 0 } else { depth };
 
         // 2. Expand the neighborhood breadth-first along current edges.
         //
@@ -617,6 +711,9 @@ impl Store {
 
         // 3. Render within budget.
         let mut out = String::new();
+        if !hits.notes.is_empty() {
+            let _ = writeln!(out, "> {}\n", hits.notes.join(" · "));
+        }
         let mut rendered_seeds = Vec::new();
         let mut truncated = 0usize;
         for (id, _, is_seed) in &order {
@@ -624,6 +721,7 @@ impl Store {
                 id,
                 *is_seed,
                 matched_obs.get(id).map(Vec::as_slice).unwrap_or(&[]),
+                *is_seed && hits.only_matched_facts,
             )?;
             if !out.is_empty() && out.len() + block.len() > budget_chars {
                 truncated += 1;
@@ -645,7 +743,7 @@ impl Store {
         // 4. Usage feeds the session brief ranking.
         // One transaction for all bumps: a single commit instead of one per entity.
         let t = now();
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = crate::db::write_tx(&self.conn)?;
         {
             let mut bump = self.conn.prepare_cached(
                 "UPDATE nodes SET access_count = access_count + 1, accessed_at = ?2 WHERE id = ?1",
@@ -658,98 +756,13 @@ impl Store {
         Ok(out)
     }
 
-    /// Capped, unranked match count: cheap, because it never computes bm25.
-    fn fts_count(&self, fts_query: &str, cap: i64) -> Result<i64> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT count(*) FROM (SELECT 1 FROM fts WHERE fts MATCH ?1 LIMIT ?2)",
-        )?;
-        Ok(stmt.query_row(params![fts_query, cap], |r| r.get(0))?)
-    }
-
-    /// Top hits by bm25. FTS5 scores every match before applying a LIMIT, so for a
-    /// query matching more than `COMMON` entries only the newest 400 are scored.
-    /// That bounds the cost on large graphs; such broad queries are low-signal anyway.
-    fn fts_hits(&self, fts_query: &str) -> Result<Vec<(i64, f64)>> {
-        let sql = if self.fts_count(fts_query, COMMON + 1)? <= COMMON {
-            "SELECT rowid, bm25(fts) FROM fts WHERE fts MATCH ?1 ORDER BY rank LIMIT 80"
-        } else {
-            "SELECT rowid, bm25(fts) FROM fts WHERE fts MATCH ?1 ORDER BY rowid DESC LIMIT 400"
-        };
-        let mut stmt = self.conn.prepare_cached(sql)?;
-        let mut rows: Vec<(i64, f64)> = stmt
-            .query_map([fts_query], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<std::result::Result<_, _>>()?;
-        rows.sort_by(|a, b| a.1.total_cmp(&b.1));
-        rows.truncate(80);
-        Ok(rows)
-    }
-
-    /// Terms matching at most `COMMON` entries, so OR-widening is driven by the
-    /// distinctive words of a query rather than the ubiquitous ones.
-    fn selective_terms(&self, toks: &[String]) -> Result<Vec<String>> {
-        let mut keep = Vec::new();
-        for t in toks {
-            let n = self.fts_count(t, COMMON + 1)?;
-            if n > 0 && n <= COMMON {
-                keep.push(t.clone());
-            }
-        }
-        Ok(if keep.is_empty() { toks.to_vec() } else { keep })
-    }
-
-    /// Fold FTS hits into per-entity scores. Entity rows have even FTS rowids, facts odd.
-    fn absorb_hits(
+    fn render_node(
         &self,
-        hits: Vec<(i64, f64)>,
-        weight: f64,
-        seen_rows: &mut std::collections::HashSet<i64>,
-        score: &mut HashMap<String, f64>,
-        matched_obs: &mut HashMap<String, Vec<i64>>,
-    ) -> Result<()> {
-        let mut node_by_rowid = self
-            .conn
-            .prepare_cached("SELECT id FROM nodes WHERE rowid = ?1")?;
-        let mut node_by_obs = self.conn.prepare_cached(
-            "SELECT node_id FROM observations WHERE id = ?1 AND valid_to IS NULL",
-        )?;
-        for (rowid, bm) in hits {
-            if !seen_rows.insert(rowid) {
-                continue;
-            }
-            let s = -bm * weight; // bm25() is lower-is-better
-            let (node, w) = if rowid % 2 == 0 {
-                match node_by_rowid
-                    .query_row([rowid / 2], |r| r.get::<_, String>(0))
-                    .optional()?
-                {
-                    Some(n) => (n, 1.5),
-                    None => continue,
-                }
-            } else {
-                let oid = (rowid - 1) / 2;
-                match node_by_obs
-                    .query_row([oid], |r| r.get::<_, String>(0))
-                    .optional()?
-                {
-                    Some(n) => {
-                        matched_obs.entry(n.clone()).or_default().push(oid);
-                        (n, 1.0)
-                    }
-                    None => continue,
-                }
-            };
-            // The best hit counts fully; further hits on the same entity add a little.
-            let e = score.entry(node).or_insert(0.0);
-            *e = if *e == 0.0 {
-                s * w
-            } else {
-                e.max(s * w) + 0.25 * s * w
-            };
-        }
-        Ok(())
-    }
-
-    fn render_node(&self, id: &str, is_seed: bool, matched: &[i64]) -> Result<String> {
+        id: &str,
+        is_seed: bool,
+        matched: &[i64],
+        only_matched: bool,
+    ) -> Result<String> {
         let (name, kind, summary, pinned): (String, String, Option<String>, bool) = self
             .conn
             .prepare_cached("SELECT name, type, summary, pinned FROM nodes WHERE id = ?1")?
@@ -783,6 +796,9 @@ impl Store {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0))
             })?
             .collect::<std::result::Result<_, _>>()?;
+        if only_matched {
+            facts.retain(|f| matched.contains(&f.0));
+        }
         let total = facts.len();
         facts.sort_by_key(|f| !matched.contains(&f.0));
         for (oid, text, source, stale) in facts.iter().take(cap) {
@@ -846,7 +862,24 @@ impl Store {
         Ok(s)
     }
 
-    fn no_match(&self, query: &str) -> Result<String> {
+    fn no_match(&self, query: &str, opts: &RecallOpts, hits: &search::Hits) -> Result<String> {
+        let mut out = String::new();
+        if !hits.notes.is_empty() {
+            let _ = writeln!(out, "> {}", hits.notes.join(" · "));
+        }
+        let what = match opts.mode {
+            Mode::Exact => "No exact match",
+            _ => "No match",
+        };
+        let _ = write!(out, "{what} for \"{}\"", query.trim());
+        if !opts.filter.is_empty() {
+            let _ = write!(out, " with filter {}", opts.filter.describe());
+        }
+        out.push('.');
+        if !hits.suggestions.is_empty() {
+            let _ = write!(out, " Did you mean: {}?", hits.suggestions.join(", "));
+            return Ok(out);
+        }
         let mut stmt = self.conn.prepare_cached(
             "SELECT id, type FROM nodes ORDER BY pinned DESC, access_count DESC, updated_at DESC LIMIT 12",
         )?;
@@ -860,11 +893,14 @@ impl Store {
             })?
             .collect::<std::result::Result<_, _>>()?;
         if top.is_empty() {
-            return Ok(format!("No match for \"{query}\": the graph is empty."));
+            out.push_str(" The graph is empty.");
+        } else {
+            let _ = write!(
+                out,
+                " Nothing cached on this yet. Most-used entities: {}",
+                top.join(", ")
+            );
         }
-        Ok(format!(
-            "No match for \"{query}\". Nothing cached on this yet. Most-used entities: {}",
-            top.join(", ")
-        ))
+        Ok(out)
     }
 }

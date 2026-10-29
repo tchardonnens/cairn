@@ -1,4 +1,6 @@
 use cairn::brief::{DEFAULT_BUDGET_TOKENS, brief};
+use cairn::embed::{self, EmbedHandle};
+use cairn::search::{Filter, Mode, OneOrMany};
 use cairn::store::RecallOpts;
 use cairn::{db, git, hooks, mcp};
 use std::process::ExitCode;
@@ -8,7 +10,9 @@ const USAGE: &str = "cairn: knowledge graph memory for AI agents
 USAGE:
   cairn serve                   Run the MCP server on stdio
   cairn brief [--budget N]      Print the session brief (N tokens, default 2000)
-  cairn recall <query> [--depth N] [--budget N]
+  cairn recall [query] [--mode hybrid|exact|keyword|semantic] [--type T] [--namespace NS]
+               [--source PATH] [--related-to ID] [--since 7d] [--case-sensitive] [--depth N] [--budget N]
+  cairn reindex                 Embed everything not yet embedded (downloads the model if needed)
   cairn stats                   Counts of entities, facts, relations, stale items
   cairn refresh                 Flag facts stale from git changes since last run
   cairn path                    Print the database path in use
@@ -19,7 +23,13 @@ USAGE:
 ENV:
   CAIRN_DB            Database file (default: <project root>/.cairn/graph.db)
   CAIRN_PROJECT_DIR   Project directory (else $CLAUDE_PROJECT_DIR, else cwd)
-  CAIRN_BRIEF_TOKENS  Brief budget for the SessionStart hook
+  CAIRN_BRIEF         SessionStart injection: off (default), stale, full
+  CAIRN_BRIEF_TOKENS  Brief budget when CAIRN_BRIEF=full
+  CAIRN_EMBED         Embeddings: local (default), http, hash, off
+  CAIRN_EMBED_MODEL   Model2Vec repo/folder (local) or model name (http)
+  CAIRN_EMBED_URL     OpenAI-compatible embeddings endpoint (http)
+  CAIRN_EMBED_API_KEY Bearer token for the endpoint (http)
+  CAIRN_MIN_SIM       Minimum cosine similarity for semantic hits (default 0.3)
   CAIRN_NUDGE=1       Enable the Stop-hook reminder to save findings";
 
 fn flag(args: &[String], name: &str) -> Option<usize> {
@@ -29,6 +39,13 @@ fn flag(args: &[String], name: &str) -> Option<usize> {
         .and_then(|v| v.parse().ok())
 }
 
+fn sflag(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
 fn positional(args: &[String]) -> Vec<&str> {
     let mut out = Vec::new();
     let mut skip = false;
@@ -36,7 +53,7 @@ fn positional(args: &[String]) -> Vec<&str> {
         if skip {
             skip = false;
         } else if a.starts_with("--") {
-            skip = true;
+            skip = a != "--case-sensitive";
         } else {
             out.push(a.as_str());
         }
@@ -51,11 +68,12 @@ fn run() -> db::Result<ExitCode> {
     match cmd {
         "serve" => {
             let store = hooks::open_store(None)?;
-            eprintln!(
-                "cairn: serving {}",
-                db::resolve_db_path(Some(&store.root)).display()
-            );
-            mcp::serve(store)?;
+            let path = db::resolve_db_path(Some(&store.root));
+            eprintln!("cairn: serving {}", path.display());
+            // The model loads in the background; searches skip the semantic channel until it's ready.
+            let handle = EmbedHandle::load_in_background();
+            let notify = embed::spawn_worker(path, store.root.clone(), handle.clone());
+            mcp::serve(store.with_embedder(handle).with_notify(notify))?;
         }
         "brief" => {
             let store = hooks::open_store(None)?;
@@ -69,11 +87,29 @@ fn run() -> db::Result<ExitCode> {
         }
         "recall" => {
             let q = positional(rest).join(" ");
-            if q.is_empty() {
-                eprintln!("usage: cairn recall <query>");
+            let filter = Filter {
+                types: sflag(rest, "--type")
+                    .map(OneOrMany::One)
+                    .unwrap_or_default(),
+                namespace: sflag(rest, "--namespace"),
+                source: sflag(rest, "--source"),
+                related_to: sflag(rest, "--related-to"),
+                since: sflag(rest, "--since"),
+                ..Default::default()
+            };
+            if q.is_empty() && filter.is_empty() {
+                eprintln!(
+                    "usage: cairn recall <query> [--mode M] [--type T] [--namespace NS] [--source P] [--since 7d]"
+                );
                 return Ok(ExitCode::from(2));
             }
-            let store = hooks::open_store(None)?;
+            let mode: Mode = match sflag(rest, "--mode") {
+                Some(m) => serde_json::from_value(serde_json::Value::String(m))
+                    .map_err(|_| "--mode must be hybrid, exact, keyword or semantic")?,
+                None => Mode::Hybrid,
+            };
+            let store = hooks::open_store(None)?.with_embedder(EmbedHandle::load_now());
+            store.embed_pending()?;
             let d = RecallOpts::default();
             let opts = RecallOpts {
                 depth: flag(rest, "--depth")
@@ -81,8 +117,20 @@ fn run() -> db::Result<ExitCode> {
                     .unwrap_or(d.depth),
                 limit: flag(rest, "--limit").unwrap_or(d.limit),
                 budget_tokens: flag(rest, "--budget").unwrap_or(d.budget_tokens),
+                mode,
+                filter,
+                case_sensitive: rest.iter().any(|a| a == "--case-sensitive"),
             };
             println!("{}", store.recall(&q, opts)?);
+        }
+        "reindex" => {
+            let store = hooks::open_store(None)?.with_embedder(EmbedHandle::load_now());
+            match store.embed.state() {
+                cairn::embed::EmbedState::Ready(id) => {
+                    println!("embedded {} rows with {id}", store.embed_pending()?)
+                }
+                other => println!("embeddings not available: {other:?}"),
+            }
         }
         "stats" => {
             let s = hooks::open_store(None)?.stats()?;

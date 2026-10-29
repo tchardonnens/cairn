@@ -165,3 +165,30 @@ pub fn brief(store: &Store, budget_tokens: usize) -> Result<String> {
     let _ = write!(out, "[brief ~{} tokens]", est_tokens(out.len()));
     Ok(out)
 }
+
+/// Only the stale-facts warning, or `None` when nothing is stale.
+pub fn stale_notice(store: &Store) -> Result<Option<String>> {
+    let st = store.stats()?;
+    if st.stale == 0 {
+        return Ok(None);
+    }
+    let mut stmt = store.conn.prepare_cached(
+        "SELECT o.id, o.node_id, o.text, o.source_path FROM observations o INDEXED BY obs_stale
+         WHERE o.valid_to IS NULL AND o.stale = 1 ORDER BY o.created_at DESC LIMIT 8",
+    )?;
+    let rows: Vec<(i64, String, String, Option<String>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    let mut out = format!(
+        "cairn: {} remembered facts may be stale (their source files changed). Verify before relying on them, then `confirm` or `supersede`:\n",
+        st.stale
+    );
+    for (id, node, text, path) in rows {
+        let _ = writeln!(
+            out,
+            "- #{id} `{node}`: {text}{}",
+            path.map(|p| format!(" ({p})")).unwrap_or_default()
+        );
+    }
+    Ok(Some(out))
+}

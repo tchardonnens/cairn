@@ -42,7 +42,7 @@ pub fn refresh_staleness(conn: &Connection, root: &Path) -> Result<usize> {
             let commit_time: i64 = git(root, &["log", "-1", "--format=%ct", &head])
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(i64::MAX);
-            let tx = conn.unchecked_transaction()?;
+            let tx = crate::db::write_tx(conn)?;
             {
                 let mut obs = conn.prepare_cached(
                     "UPDATE observations SET stale = 1

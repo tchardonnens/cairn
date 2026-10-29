@@ -1,7 +1,7 @@
 //! Claude Code hook entry points. Hooks must never break a session: every failure
 //! degrades to printing nothing and exiting 0.
 
-use crate::brief::{DEFAULT_BUDGET_TOKENS, brief};
+use crate::brief::{DEFAULT_BUDGET_TOKENS, brief, stale_notice};
 use crate::db::{self, meta_get, meta_set};
 use crate::git::refresh_staleness;
 use crate::store::Store;
@@ -37,16 +37,24 @@ pub fn open_store(project: Option<&Path>) -> db::Result<Store> {
     Ok(Store::new(conn, root))
 }
 
-/// SessionStart: refresh git staleness, then inject the brief as additional context.
+/// SessionStart: refresh git staleness, then inject context only if configured to.
+///
+/// `CAIRN_BRIEF`: `off` (default, inject nothing; the agent pulls with `recall`),
+/// `stale` (inject only when facts went stale, which is when silence would mislead),
+/// `full` (the token-budgeted brief).
 pub fn session_start() -> Option<String> {
     let input = read_input();
     let store = open_store(project_dir(&input).as_deref()).ok()?;
     let _ = refresh_staleness(&store.conn, &store.root);
-    let text = brief(
-        &store,
-        env_usize("CAIRN_BRIEF_TOKENS", DEFAULT_BUDGET_TOKENS),
-    )
-    .ok()?;
+    let text = match std::env::var("CAIRN_BRIEF").unwrap_or_default().as_str() {
+        "full" | "1" => brief(
+            &store,
+            env_usize("CAIRN_BRIEF_TOKENS", DEFAULT_BUDGET_TOKENS),
+        )
+        .ok()?,
+        "stale" => stale_notice(&store).ok().flatten()?,
+        _ => return None,
+    };
     Some(
         json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}})
             .to_string(),

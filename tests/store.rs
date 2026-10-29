@@ -118,6 +118,7 @@ fn recall_respects_budget() {
                 depth: 0,
                 limit: 25,
                 budget_tokens: 200,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -239,6 +240,7 @@ fn traversal_terminates_on_cycles_self_loops_and_cliques() {
                     depth,
                     limit: 6,
                     budget_tokens: 20_000,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -262,6 +264,7 @@ fn traversal_terminates_on_cycles_self_loops_and_cliques() {
                 depth: 2,
                 limit: 1,
                 budget_tokens: 20_000,
+                ..Default::default()
             },
         )
         .unwrap();

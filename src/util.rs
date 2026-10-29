@@ -88,16 +88,18 @@ pub fn source_path(source: &str, root: &Path) -> Option<String> {
     Some(rel)
 }
 
-/// FTS5 queries for free text: `(all, any)`. Tokens are quoted, with prefix matching
-/// on tokens of 3+ characters. `all` ANDs them (precise and cheap to rank), `any`
-/// ORs them (the fallback when too few entries contain every term).
+/// FTS5 queries for free text: `(all, any)`. `all` ANDs the terms (precise and cheap
+/// to rank), `any` ORs them (the fallback when too few entries contain every term).
 pub fn fts_queries(q: &str) -> Option<(String, String)> {
-    let toks = fts_tokens(q)?;
+    let toks = quote_terms(&terms(q));
+    if toks.is_empty() {
+        return None;
+    }
     Some((toks.join(" AND "), toks.join(" OR ")))
 }
 
-/// Quoted FTS5 terms extracted from free text (stopwords dropped, max 16).
-pub fn fts_tokens(q: &str) -> Option<Vec<String>> {
+/// Lowercased search terms from free text: stopwords dropped, deduplicated, max 16.
+pub fn terms(q: &str) -> Vec<String> {
     let mut toks: Vec<String> = Vec::new();
     for raw in q.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
         if raw.is_empty() || (raw.chars().count() < 2 && !raw.chars().all(|c| c.is_ascii_digit())) {
@@ -112,25 +114,106 @@ pub fn fts_tokens(q: &str) -> Option<Vec<String>> {
             break;
         }
     }
-    if toks.is_empty() {
+    toks
+}
+
+/// Quote terms for FTS5. Porter stemming already folds inflections ("rotating" ~
+/// "rotate"), so prefix matching, which costs several times more per term, is kept
+/// for the last term only: the one most likely to be a partial word or id fragment.
+pub fn quote_terms(toks: &[String]) -> Vec<String> {
+    let last = toks.len().saturating_sub(1);
+    toks.iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let t = t.replace('"', "");
+            if i == last && t.chars().count() >= 3 {
+                format!("\"{t}\"*")
+            } else {
+                format!("\"{t}\"")
+            }
+        })
+        .collect()
+}
+
+/// Quote an arbitrary string as one FTS5 phrase (for the trigram substring index).
+pub fn quote_phrase(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+/// Parse a time filter: "30m", "12h", "7d", "2w", a date "2026-10-01", or unix seconds.
+/// Returns the unix timestamp it denotes (for durations: now minus the duration).
+pub fn parse_since(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if let Ok(ts) = s.parse::<i64>() {
+        return Some(ts);
+    }
+    if let Some((num, unit)) = s.char_indices().last().map(|(i, c)| (&s[..i], c))
+        && let Ok(n) = num.trim().parse::<i64>()
+    {
+        let secs = match unit {
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86_400,
+            'w' => 7 * 86_400,
+            _ => 0,
+        };
+        if secs > 0 {
+            return Some(now() - n * secs);
+        }
+    }
+    let parts: Vec<i64> = s.split('-').filter_map(|p| p.parse().ok()).collect();
+    if let [y, m, d] = parts[..]
+        && (1..=12).contains(&m)
+        && (1..=31).contains(&d)
+    {
+        return Some(days_from_civil(y, m, d) * 86_400);
+    }
+    None
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's algorithm).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Optimal string alignment distance (Levenshtein plus adjacent transpositions),
+/// giving up early once it exceeds `max`.
+pub fn osa_distance(a: &str, b: &str, max: usize) -> Option<usize> {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.len().abs_diff(b.len()) > max {
         return None;
     }
-    // Porter stemming already folds inflections ("rotating" ~ "rotate"), so prefix
-    // matching, which costs several times more per term, is kept for the last term
-    // only: the one most likely to be a partial word or an id fragment.
-    let last = toks.len() - 1;
-    Some(
-        toks.iter()
-            .enumerate()
-            .map(|(i, t)| {
-                if i == last && t.chars().count() >= 3 {
-                    format!("\"{t}\"*")
-                } else {
-                    format!("\"{t}\"")
-                }
-            })
-            .collect(),
-    )
+    let w = b.len() + 1;
+    let mut prev2 = vec![0usize; w];
+    let mut prev: Vec<usize> = (0..w).collect();
+    let mut cur = vec![0usize; w];
+    for i in 1..=a.len() {
+        cur[0] = i;
+        let mut row_min = cur[0];
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut v = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                v = v.min(prev2[j - 2] + 1);
+            }
+            cur[j] = v;
+            row_min = row_min.min(v);
+        }
+        if row_min > max {
+            return None;
+        }
+        std::mem::swap(&mut prev2, &mut prev);
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    let d = prev[b.len()];
+    (d <= max).then_some(d)
 }
 
 const STOPWORDS: &[&str] = &[
@@ -191,5 +274,26 @@ mod tests {
         assert_eq!(all, "\"auth\" AND \"flow\" AND \"work\"*");
         assert_eq!(any, "\"auth\" OR \"flow\" OR \"work\"*");
         assert_eq!(fts_queries("??"), None);
+        assert_eq!(quote_phrase("a\"b"), "\"a\"\"b\"");
+    }
+
+    #[test]
+    fn since() {
+        assert_eq!(parse_since("2026-10-01"), Some(1_790_812_800));
+        assert_eq!(parse_since("1700000000"), Some(1_700_000_000));
+        let d = parse_since("7d").unwrap();
+        assert!((now() - 7 * 86_400 - d).abs() <= 1);
+        assert_eq!(parse_since("soon"), None);
+    }
+
+    #[test]
+    fn distance() {
+        assert_eq!(osa_distance("auth", "atuh", 2), Some(1)); // transposition
+        assert_eq!(osa_distance("postgress", "postgres", 2), Some(1));
+        assert_eq!(
+            osa_distance("authentification", "authentication", 2),
+            Some(2)
+        );
+        assert_eq!(osa_distance("kubernetes", "postgres", 2), None);
     }
 }

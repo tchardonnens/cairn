@@ -5,7 +5,42 @@ use std::path::{Path, PathBuf};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+
+/// v2: exact substring search (trigram), typo correction (vocabulary), embeddings.
+/// All keyed by the FTS rowid scheme: entity rows `2 * nodes.rowid`, fact rows `2 * observations.id + 1`.
+const SCHEMA_V2: &str = r#"
+-- Literal substring search. Contentless: the text itself lives in `fts`.
+CREATE VIRTUAL TABLE IF NOT EXISTS tri USING fts5(
+  body, tokenize = 'trigram remove_diacritics 1', content = '', contentless_delete = 1
+);
+
+-- Every word in the graph with its document frequency, for typo correction.
+CREATE TABLE IF NOT EXISTS vocab (
+  id   INTEGER PRIMARY KEY,
+  term TEXT NOT NULL UNIQUE,
+  df   INTEGER NOT NULL
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS vocab_tri USING fts5(
+  term, tokenize = 'trigram', content = '', contentless_delete = 1
+);
+
+-- Read-only view of the stemmed terms in `fts` (no storage of its own): lets typo
+-- correction reach stems, e.g. "limt" -> "limit" when the text only says "limited".
+CREATE VIRTUAL TABLE IF NOT EXISTS fts_terms USING fts5vocab(fts, row);
+
+-- int8-quantized, L2-normalized embeddings. `seq` lets a running server load only new rows.
+CREATE TABLE IF NOT EXISTS vecs (
+  rowid INTEGER PRIMARY KEY,
+  seq   INTEGER NOT NULL,
+  data  BLOB NOT NULL,
+  scale REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS vecs_seq ON vecs(seq);
+
+-- Rows whose text changed and still need an embedding.
+CREATE TABLE IF NOT EXISTS pending (rowid INTEGER PRIMARY KEY);
+"#;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -94,9 +129,14 @@ pub fn open_in_memory() -> Result<Connection> {
 
 fn configure(conn: &Connection) -> Result<()> {
     conn.busy_timeout(std::time::Duration::from_millis(3000))?;
+    // Switching to WAL needs an exclusive lock and bypasses the busy handler, so two
+    // processes opening a fresh database at once can collide here: retry briefly.
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") && !mode.eq_ignore_ascii_case("memory") {
+        retry_busy(|| conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0)))?;
+    }
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
+        "PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
          PRAGMA temp_store = MEMORY;
          PRAGMA cache_size = -16000;
@@ -104,10 +144,37 @@ fn configure(conn: &Connection) -> Result<()> {
     )?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version < SCHEMA_VERSION {
-        conn.execute_batch(SCHEMA)?;
-        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+        let tx = write_tx(conn)?;
+        // Another connection may have migrated while we waited for the lock.
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version < SCHEMA_VERSION {
+            conn.execute_batch(SCHEMA)?;
+            conn.execute_batch(SCHEMA_V2)?;
+            if version == 1 {
+                // Existing graph: build the new indexes from what's already in `fts`.
+                crate::index::backfill(conn)?;
+            }
+            conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+        }
+        tx.commit()?;
     }
     Ok(())
+}
+
+/// Retry an operation that can fail with SQLITE_BUSY outside the busy handler, for up to 3s.
+fn retry_busy<T>(mut f: impl FnMut() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match f() {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::DatabaseBusy
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
 }
 
 /// Where this process should keep its graph.
@@ -159,6 +226,16 @@ pub fn ensure_gitignore(db_path: &Path) {
             let _ = std::fs::write(gi, "# cairn knowledge graph (local by default)\n*\n");
         }
     }
+}
+
+/// Begin a write transaction that takes the write lock up front (`BEGIN IMMEDIATE`).
+///
+/// With several connections writing (the server and its embedding worker), a deferred
+/// transaction that reads and then writes fails with SQLITE_BUSY when another writer
+/// committed in between, and the busy timeout can't help because its snapshot is stale.
+/// Locking first makes contention wait on the busy timeout instead.
+pub fn write_tx(conn: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
 }
 
 pub fn meta_get(conn: &Connection, key: &str) -> Option<String> {

@@ -16,6 +16,7 @@ impl Client {
         let mut child = Command::new(env!("CARGO_BIN_EXE_cairn"))
             .arg("serve")
             .env("CAIRN_DB", db)
+            .env("CAIRN_EMBED", "hash")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -109,7 +110,7 @@ fn full_protocol_roundtrip() {
     let (out, err) = c.call("recall", json!({}));
     assert!(
         err && out.contains("query"),
-        "missing query is a tool error, not a protocol error"
+        "missing query and filter is a tool error, not a protocol error"
     );
 
     let res = c.request("resources/read", json!({"uri": "cairn://brief"}));
@@ -129,22 +130,18 @@ fn full_protocol_roundtrip() {
     );
 }
 
-#[test]
-fn session_start_hook_emits_additional_context() {
-    let tmp = tempfile::tempdir().unwrap();
-    let db = tmp.path().join("g.db");
-    {
-        let mut c = Client::start(&db);
-        c.call("remember", json!({"observations": [{"entity": "convention:tests", "text": "Integration tests drive the real binary"}]}));
-    }
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cairn"))
-        .args(["hook", "session-start"])
-        .env("CAIRN_DB", &db)
-        .env("CLAUDE_PROJECT_DIR", tmp.path())
+fn run_hook(db: &std::path::Path, dir: &std::path::Path, brief: Option<&str>) -> String {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cairn"));
+    cmd.args(["hook", "session-start"])
+        .env("CAIRN_DB", db)
+        .env("CLAUDE_PROJECT_DIR", dir)
+        .env_remove("CAIRN_BRIEF")
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stdout(Stdio::piped());
+    if let Some(b) = brief {
+        cmd.env("CAIRN_BRIEF", b);
+    }
+    let mut child = cmd.spawn().unwrap();
     child
         .stdin
         .take()
@@ -153,7 +150,30 @@ fn session_start_hook_emits_additional_context() {
         .unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn session_start_injects_nothing_unless_configured() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("g.db");
+    {
+        let mut c = Client::start(&db);
+        c.call("remember", json!({"observations": [{"entity": "convention:tests", "text": "Integration tests drive the real binary"}]}));
+    }
+    assert_eq!(
+        run_hook(&db, tmp.path(), None),
+        "",
+        "default: no context injected"
+    );
+    assert_eq!(
+        run_hook(&db, tmp.path(), Some("stale")),
+        "",
+        "stale mode: nothing stale, nothing injected"
+    );
+
+    let full = run_hook(&db, tmp.path(), Some("full"));
+    let v: Value = serde_json::from_str(&full).unwrap();
     assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");
     assert!(
         v["hookSpecificOutput"]["additionalContext"]
@@ -161,4 +181,34 @@ fn session_start_hook_emits_additional_context() {
             .unwrap()
             .contains("Integration tests drive the real binary")
     );
+}
+
+#[test]
+fn recall_tool_accepts_modes_and_filters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut c = Client::start(&tmp.path().join("g.db"));
+    c.request("initialize", json!({"protocolVersion": "2025-06-18"}));
+    c.call("remember", json!({
+        "entities": [{"id": "svc:auth", "type": "service"}, {"id": "db:users", "type": "database"}],
+        "observations": [{"entity": "svc:auth", "text": "Uses RATE_LIMIT_MAX", "source": "src/auth/limits.rs"},
+                         {"entity": "db:users", "text": "Postgres 16"}]
+    }));
+    let (out, err) = c.call(
+        "recall",
+        json!({"query": "rate_limit_max", "mode": "exact"}),
+    );
+    assert!(!err && out.contains("svc:auth"), "{out}");
+    let (out, err) = c.call("recall", json!({"filter": {"type": ["database"]}}));
+    assert!(
+        !err && out.contains("db:users") && !out.contains("svc:auth"),
+        "{out}"
+    );
+    let (out, err) = c.call("recall", json!({"query": "postgress", "mode": "keyword"}));
+    assert!(!err && out.contains("postgress → postgres"), "{out}");
+    let (out, err) = c.call("recall", json!({"query": "x", "mode": "fuzzy"}));
+    assert!(err && out.contains("mode"), "{out}");
+    let (out, err) = c.call("recall", json!({"filter": {"since": "someday"}}));
+    assert!(err && out.contains("since"), "{out}");
+    let (out, err) = c.call("recall", json!({}));
+    assert!(err && out.contains("query"), "{out}");
 }

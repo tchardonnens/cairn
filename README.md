@@ -2,58 +2,119 @@
 
 Persistent knowledge graph memory for AI agents, built for minimal latency.
 
-Agents waste a dozen tool calls per session rebuilding context they already worked out last time. cairn caches that knowledge as a graph (entities, facts, relations) in SQLite and serves it over MCP. Its main lever is not a tool at all: a **session brief** is injected into context when the session starts, so most sessions begin warm with zero calls.
+Agents waste a dozen tool calls per session rebuilding context they already worked out last time. cairn caches that knowledge as a graph (entities, facts, relations) in SQLite and serves it over MCP. The agent pulls what it needs with one `recall`: hybrid search over exact strings, keywords and meaning, narrowed by metadata, returning matches with their facts and graph neighborhood in a single block.
 
-- **One Rust binary**, no runtime, no async executor, no network. ~2.8 MB static, SQLite bundled.
-- **Coarse tools**: one `recall` returns matches, their facts, relations and neighborhood in one block; one `remember` saves a whole batch atomically.
-- **Facts carry provenance**: each fact can cite a file or URL. When a cited file changes in git, the fact is flagged ⚠ stale instead of silently lying.
-- **History, not overwrite**: `supersede` retires a fact and links its replacement.
+- **One Rust binary.** No async runtime and no server process to run. SQLite and the embedding model run in-process.
+- **Hybrid retrieval.** Exact (ids, literal substrings), keyword (BM25, typo-tolerant) and semantic (embeddings) channels, fused by reciprocal rank. Metadata filters apply to all of them, or work alone.
+- **Pull, not push.** Nothing is injected into context unless you opt in.
+- **Facts carry provenance.** Each fact can cite a file or URL. When a cited file changes in git, the fact is flagged ⚠ stale instead of silently lying.
+- **History, not overwrite.** `supersede` retires a fact and links its replacement.
 
 ## Latency
 
-Measured on a Linux container, release build (`cargo run --release --example bench -- <entities> <facts_per_entity>`):
+Release build, Linux container (`cargo run --release --example bench -- <entities> <facts_per_entity>`). Vectors are 512-dim int8, the size `potion-retrieval-32M` produces.
 
-| Graph | recall (depth 1) p50 / p95 | brief (2k tokens) | remember (small batch) |
-|---|---|---|---|
-| 2k entities, 10k facts, 4k relations | 1.8 ms / 2.1 ms | 0.9 ms | 60 µs |
-| 20k entities, 100k facts, 40k relations ¹ | 5.5 ms / 6.8 ms | 3.2 ms | 85 µs |
+| `recall` p50 (p95) | 2k entities, 10k facts | 20k entities, 100k facts ¹ |
+|---|---|---|
+| hybrid (all channels) | 3.4 ms (3.9) | 7.0 ms (8.3) |
+| hybrid, query with typos | 3.3 ms (4.1) | 6.6 ms (7.3) |
+| keyword | 1.7 ms (2.1) | 5.0 ms (6.3) |
+| semantic | 2.0 ms (2.1) | 2.3 ms (2.6) |
+| exact substring | 1.9 ms (4.8) | 2.1 ms (6.3) |
+| hybrid + metadata filter | 3.3 ms (4.0) | 11.1 ms (12.4) |
+| metadata filter only | 0.4 ms (0.5) | 1.7 ms (1.8) |
 
-| Cold path | p50 |
+| Other | |
 |---|---|
-| process spawn → MCP `initialize` response | 1.8 ms |
-| process spawn → first `recall` result | 5.7 ms |
-| `SessionStart` hook, end to end | 4.7 ms |
+| `remember`, small batch | ~100 µs |
+| spawn → MCP `initialize` | 2.5 ms (the model loads in the background; queries never wait for it) |
+| vector index load (once per server process) | 14 ms per 12k rows |
 
-¹ Worst case on purpose: synthetic text drawn from a 32-word vocabulary, so every term matches ~15% of entries. Real graphs have far more distinctive terms and are faster.
+¹ Worst case on purpose: synthetic text from a 32-word vocabulary, so every term matches ~15% of entries. Real graphs have far more distinctive terms.
 
-How it stays fast:
+The semantic numbers above use a hash embedder as a stand-in, because the build sandbox couldn't download models. They cover the vector index search, which is the per-query cost that scales with graph size. Model2Vec encoding of the short query is a token lookup plus a mean, and adds little on top, but it wasn't measured here.
 
-- Full-text search runs AND first and widens to OR only when needed, dropping terms too common to rank meaningfully.
-- When a query still matches more than 2,000 entries, bm25 scores only the newest 400 instead of all of them, because FTS5 scores every match before applying a LIMIT.
-- Prefix matching applies to the last term only; Porter stemming covers inflections.
-- An exact id or alias is a primary-key lookup with no full-text search.
-- Partial indexes keep stale counts and brief ranking off table scans. The brief ranks a bounded candidate set however large the graph grows.
-- WAL mode, prepared-statement cache, one transaction per write batch.
+## Search
+
+`recall` runs up to four channels and fuses them with weighted reciprocal-rank fusion (RRF). Each channel adds `weight / (10 + rank)` for the first position at which an entity appears. RRF needs no calibration between bm25, cosine and literal-match scores, which is why it's the standard way to combine heterogeneous retrievers.
+
+| Channel | What it matches | How |
+|---|---|---|
+| **exact id** | `svc:auth`, an alias, or a name | primary-key and alias lookup. A bare id skips all other channels. |
+| **exact substring** | literal strings: `RATE_LIMIT_MAX`, `src/auth.rs`, `"every use"` | FTS5 trigram index (case- and diacritic-insensitive; optional `case_sensitive`). In hybrid mode it runs on quoted parts and on identifier-like tokens (snake_case, dotted, paths, camelCase). |
+| **keyword** | words, inflections (`rotating` ≈ `rotate`), typos | FTS5 BM25 with Porter stemming. AND first, OR fallback that drops terms too common to rank. Unknown words are corrected against the graph's own vocabulary; see below. |
+| **semantic** | paraphrases: "login throttling" finds "rate limited" | embeddings in an in-memory int8 index. Exact scan up to 20k rows, then a sign-bit Hamming prefilter with int8 rescoring. Hits below a similarity floor (`CAIRN_MIN_SIM`, default 0.3) are dropped. |
+
+`mode` restricts recall to one kind: `hybrid` (default), `exact`, `keyword` or `semantic`.
+
+**Typo correction.** The vocabulary table tracks every word in the graph with its document frequency, updated on every write. Only words that appear nowhere in the graph get corrected:
+
+- Short words (≤5 chars) are checked by generating every single-edit variant, which catches transpositions like `atuh → auth`.
+- Longer words get trigram candidate retrieval plus edit-distance verification (≤1 edit up to 8 chars, ≤2 above), so `authentification → authentication`.
+- The last word is never corrected if it's a prefix of a real word, since it's probably still being typed.
+
+Corrections are reported in the result (`> corrected atuh → auth`). An exact-mode miss suggests spellings instead.
+
+**Metadata filters** constrain every channel, and with no query they list what they select:
+
+| Filter | Example | Selects |
+|---|---|---|
+| `type` | `"service"` or `["service", "database"]` | entities of these types |
+| `namespace` | `"svc"` → `svc:*`; `"mod:billing/"` | entities whose id has the prefix |
+| `source` | `"src/auth/"`, `"https://wiki…"` | facts citing a path or URL prefix (only those facts are shown) |
+| `related_to` | `"svc:auth"` | that entity and its direct neighbors |
+| `since` | `"12h"`, `"7d"`, `"2026-10-01"` | entities updated / facts recorded since |
+| `stale` | `true` | facts flagged stale |
+| `pinned` | `true` | pinned entities |
+
+```json
+{"query": "how are tokens refreshed", "filter": {"namespace": "svc", "since": "30d"}}
+{"filter": {"source": "src/auth/"}}
+{"query": "RATE_LIMIT_MAX", "mode": "exact", "case_sensitive": true}
+```
+
+## Embeddings
+
+Set with `CAIRN_EMBED`:
+
+| Provider | Setting | Notes |
+|---|---|---|
+| **local** (default) | `CAIRN_EMBED_MODEL` = Hugging Face repo or local folder, default `minishlab/potion-retrieval-32M` | [Model2Vec](https://github.com/MinishLab/model2vec) static embeddings, in-process. Downloaded once to the Hugging Face cache on first use. `minishlab/potion-base-8M` is smaller (256-dim). |
+| **http** | `CAIRN_EMBED_URL`, `CAIRN_EMBED_MODEL`, `CAIRN_EMBED_API_KEY` | Any OpenAI-compatible `/v1/embeddings`: Mistral (`https://api.mistral.ai/v1/embeddings`, `mistral-embed`), OpenAI, Ollama. Better quality, but a network round trip on every query. |
+| **hash** | | Feature-hashed words and trigrams. Lexical, not semantic; for tests and air-gapped use. |
+| **off** | | No vectors. Exact, keyword and metadata search still work. |
+
+Nothing waits for the model:
+
+- The server loads it on a background thread. Until it's ready, hybrid search runs without the semantic channel, and semantic mode falls back to keyword search with a note.
+- Writes queue rows for embedding. A background worker embeds them in batches, and the running server picks up new vectors incrementally.
+- Facts are embedded with their entity's name ("Auth service: refresh tokens rotate on every use"), so a fact is understood in context.
+- Changing the model re-embeds everything automatically. `cairn reindex` does it eagerly.
+
+## Context injection: off by default
+
+cairn never pushes context unless asked. The agent learns that memory exists from the server's short MCP instructions, and pulls with `recall`. `CAIRN_BRIEF` controls the `SessionStart` hook:
+
+| `CAIRN_BRIEF` | Injected at session start |
+|---|---|
+| `off` (default) | nothing |
+| `stale` | only when remembered facts went stale since last session (a few lines), because that's when silence would mislead |
+| `full` | the token-budgeted brief (`CAIRN_BRIEF_TOKENS`, default 2000) |
+
+The brief is also available on demand as the MCP resource `cairn://brief`.
 
 ## Install
 
-### As a Claude Code plugin (recommended)
+### As a Claude Code plugin
 
 ```bash
-# from a clone of this repo, or after pushing it to GitHub:
 /plugin marketplace add <path-or-github-owner/cairn>
 /plugin install cairn@cairn
 ```
 
-The plugin bundles the MCP server, the `SessionStart` hook that injects the brief, an opt-in `Stop` hook, and the `project-memory` skill that teaches the agent the conventions.
+The plugin bundles the MCP server, the `SessionStart` hook (staleness refresh, injection per `CAIRN_BRIEF`), an opt-in `Stop` hook, and the `project-memory` skill. The first session compiles the binary in the background into the plugin's data directory. To skip that, prebuild it with `cargo install --path .`.
 
-The first session compiles the binary in the background with `cargo` into the plugin's data directory, and tells the agent memory arrives next session. To skip that, prebuild it:
-
-```bash
-cargo install --path .          # puts `cairn` on your PATH; the launcher finds it
-```
-
-### As a plain MCP server (any MCP client)
+### As a plain MCP server
 
 ```bash
 cargo install --path .
@@ -63,78 +124,45 @@ cargo install --path .
 { "mcpServers": { "cairn": { "command": "cairn", "args": ["serve"], "env": { "CAIRN_PROJECT_DIR": "/path/to/project" } } } }
 ```
 
-Clients without hooks can read the brief as the MCP resource `cairn://brief`.
-
 ## Where the graph lives
 
-`<project root>/.cairn/graph.db`, where the project root is the enclosing git repo of `$CAIRN_PROJECT_DIR`, `$CLAUDE_PROJECT_DIR` or the working directory. A `.cairn/.gitignore` keeps it out of version control; delete that file to share the graph with your team through git.
-
-Set `CAIRN_DB=/some/path.db` for one global graph across projects.
+`<project root>/.cairn/graph.db`. The project root is the enclosing git repo of `$CAIRN_PROJECT_DIR`, `$CLAUDE_PROJECT_DIR` or the working directory. A `.cairn/.gitignore` keeps it out of version control; delete that file to share the graph with your team through git. Set `CAIRN_DB=/some/path.db` for one global graph.
 
 ## Tools
 
 | Tool | Purpose |
 |---|---|
-| `recall(query, depth=1, limit=6, budget_tokens=1500)` | Id/alias lookup or free-text search. Returns matching entities with facts (`#id`, source, ⚠ stale), relations, and neighbors up to 2 hops, in one budgeted block. |
+| `recall(query?, mode?, filter?, case_sensitive?, depth=1, limit=6, budget_tokens=1500)` | Hybrid search as above. Returns matching entities with facts (`#id`, source, ⚠ stale), relations and neighbors up to 2 hops, in one budgeted block. |
 | `remember(entities[], observations[], relations[])` | Batched, idempotent upsert. Unknown references are auto-created. Re-saving a known fact re-confirms it. |
 | `supersede(fact_id, new_text?)` or `supersede(relation)` | Retire a fact (kept as history) and optionally record its replacement. |
 | `confirm(fact_ids[])` | Clear the stale flag after re-checking. |
 | `forget(entity)` or `forget(fact_id)` | Hard delete, for things that were wrong or should never have been stored. |
 
-### Example
-
-```json
-{
-  "entities": [{"id": "svc:auth", "name": "Auth service", "type": "service", "summary": "Issues and refreshes session tokens"}],
-  "observations": [{"entity": "svc:auth", "text": "Refresh tokens rotate on every use", "source": "src/auth/refresh.rs:40"}],
-  "relations": [{"from": "svc:auth", "rel": "depends_on", "to": "db:users"}]
-}
-```
-
-`recall("auth")` then returns:
-
-```
-### Auth service `svc:auth` · service
-Issues and refreshes session tokens
-- Refresh tokens rotate on every use (#1, src/auth/refresh.rs:40)
-→ depends_on → db:users `db:users`
-
-#### `db:users` · thing
-```
-
 ## Staleness
 
-On every `SessionStart`, cairn diffs git `HEAD` against the `HEAD` it saw last time. Facts and relations whose `source` points at a changed file, and that were recorded before that commit, are flagged ⚠ stale. They show up at the top of the brief and inline in recalls until the agent `confirm`s or `supersede`s them. Run it by hand with `cairn refresh`.
+When the server starts (and at `SessionStart`), cairn diffs git `HEAD` against the `HEAD` it saw last time. Facts and relations whose `source` points at a changed file, and that were recorded at or before that commit, are flagged ⚠ stale. They stay flagged in recalls until the agent `confirm`s or `supersede`s them. `filter: {"stale": true}` lists them all. Sources like `./src/a.rs:42`, `src/a.rs#L10-20` and absolute paths inside the repo all resolve to `src/a.rs`; URLs and prose never go stale.
 
-Sources are parsed from free text: `src/a.rs`, `./src/a.rs:42`, `src/a.rs#L10-20`, and absolute paths inside the repo all resolve to `src/a.rs`. URLs and prose are kept as citations but never go stale.
+## Design notes
 
-## Hooks
-
-| Hook | Behavior |
-|---|---|
-| `SessionStart` | Refresh git staleness, inject the brief (`CAIRN_BRIEF_TOKENS`, default 2000). |
-| `Stop` | Off by default. With `CAIRN_NUDGE=1`, after `CAIRN_NUDGE_MIN_TOOLS` (default 15) tool calls without a `remember`, asks the agent once to save durable findings. Costs an extra model turn when it fires. |
-
-Hooks never fail a session: errors degrade to no output and exit 0.
+- **One rowid space.** Every searchable row is an entity description (`2 × nodes.rowid`) or a fact (`2 × observations.id + 1`). A single function, `index::index_row`, sets or clears a row's text and updates the keyword index, the trigram index, the vocabulary and the embedding queue together, so they can't drift. Deletes are O(log n) everywhere.
+- **Bounded costs.** BM25 ranking is capped when a query matches more than 2,000 rows, scoring the newest instead. Selective entity filters precompute their fact set, so candidates are admitted with hash lookups. Query-less filter listings are one indexed, LIMITed query.
+- **Cycle-safe traversal.** Cycles and self-loops are valid data. The neighborhood walk visits each entity once, with depth ≤ 2, ≤ 24 neighbors per entity, and `limit × 4` entities total.
+- **Concurrent writers.** The server and its embedding worker write through separate connections. Every write transaction takes the lock up front (`BEGIN IMMEDIATE`), so contention waits on the busy timeout instead of failing. Opening a fresh database from two processes at once is race-safe, and covered by a stress test.
+- **Schema migrations.** Databases from earlier versions are upgraded in place; existing text is backfilled into the new indexes and queued for embedding.
 
 ## CLI
 
 ```
-cairn serve | brief [--budget N] | recall <query> [--depth N] | stats | refresh | path | hook <session-start|stop>
+cairn serve
+cairn recall [query] [--mode M] [--type T] [--namespace NS] [--source P] [--related-to ID] [--since 7d] [--case-sensitive]
+cairn reindex | brief [--budget N] | stats | refresh | path | hook <session-start|stop>
 ```
-
-## Design notes
-
-- **Schema**: `nodes`, `aliases`, `edges`, `observations` with validity windows (`valid_to IS NULL` = current) and partial unique indexes, so dedup applies only to live rows. One FTS5 table indexes entities (rowid `2n`) and facts (rowid `2n+1`), which makes deletes O(log n).
-- **Cycle-safe traversal**: the graph may contain cycles and self-loops; that is real data. `recall`'s breadth-first expansion is the only walk over edges, and it always terminates. A visited set means each entity is expanded once. Depth is capped at 2, with at most 24 neighbors per node and `limit × 4` nodes in total. Tested against cycles, self-loops and a 40-node clique.
-- **Entity resolution**: ids are normalized (lowercase, whitespace to `-`). Names and aliases resolve to their entity, so `"Auth service"`, `"auth"` and `"svc:auth"` reach the same node.
-- **No embeddings yet**: FTS5 with Porter stemming plus graph expansion covers agent-written text well, with zero model calls. `sqlite-vec` hybrid search is the natural next step if recall quality on paraphrased queries matters.
 
 ## Development
 
 ```bash
-cargo test                                   # unit, store, git staleness, MCP-over-stdio tests
-cargo run --release --example bench          # latency on a 20k-entity graph
+cargo test                                   # 39 tests: unit, store, search (incl. a synthetic Model2Vec model and a concurrency stress test), git, MCP over stdio
+cargo run --release --example bench          # latency, 20k entities / 100k facts
 claude plugin validate .
 ```
 

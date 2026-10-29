@@ -3,8 +3,11 @@
 
 use cairn::brief::brief;
 use cairn::db;
+use cairn::embed::{EmbedHandle, Hash};
+use cairn::search::{Filter, Mode, OneOrMany};
 use cairn::store::{RecallOpts, RememberIn, Store};
 use serde_json::json;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const WORDS: &[&str] = &[
@@ -61,7 +64,10 @@ fn main() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bench.db");
-    let mut s = Store::new(db::open(&path).unwrap(), dir.path().to_path_buf());
+    // 512-dim vectors: the output size of potion-retrieval-32M, so vector-scan cost is
+    // realistic. The hash embedder stands in for the model (no download needed here).
+    let mut s = Store::new(db::open(&path).unwrap(), dir.path().to_path_buf())
+        .with_embedder(EmbedHandle::ready(Arc::new(Hash::new(512))));
 
     let t0 = Instant::now();
     let batch = 500;
@@ -105,6 +111,13 @@ fn main() {
         st.observations as f64 / load.as_secs_f64()
     );
 
+    let t = Instant::now();
+    let embedded = s.embed_pending().unwrap();
+    println!(
+        "embedded {embedded} rows in {:.2}s (512-dim, int8)",
+        t.elapsed().as_secs_f64()
+    );
+
     let queries = [
         "oauth token refresh",
         "postgres migration retry",
@@ -112,28 +125,92 @@ fn main() {
         "connector secret scope",
         "latency budget alert ranking",
     ];
-    for (label, opts) in [
+    let typos = [
+        "oauht tokn refresh",
+        "postgress migraton",
+        "conector secrte",
+        "latncy budgte",
+    ];
+    let module = || Filter {
+        types: OneOrMany::One("module".into()),
+        ..Default::default()
+    };
+    let cases: Vec<(&str, RecallOpts, &[&str])> = vec![
         (
-            "recall depth=0",
+            "hybrid depth=0",
             RecallOpts {
                 depth: 0,
                 ..Default::default()
             },
+            &queries,
         ),
-        ("recall depth=1", RecallOpts::default()),
+        ("hybrid depth=1", RecallOpts::default(), &queries),
         (
-            "recall depth=2",
+            "hybrid typos",
             RecallOpts {
-                depth: 2,
+                depth: 0,
                 ..Default::default()
             },
+            &typos,
         ),
-    ] {
+        (
+            "keyword",
+            RecallOpts {
+                depth: 0,
+                mode: Mode::Keyword,
+                ..Default::default()
+            },
+            &queries,
+        ),
+        (
+            "semantic",
+            RecallOpts {
+                depth: 0,
+                mode: Mode::Semantic,
+                ..Default::default()
+            },
+            &queries,
+        ),
+        (
+            "exact substring",
+            RecallOpts {
+                depth: 0,
+                mode: Mode::Exact,
+                ..Default::default()
+            },
+            &["case 77-1", "fallback, see case 123", "secret uses"],
+        ),
+        (
+            "hybrid + filter",
+            RecallOpts {
+                depth: 0,
+                filter: Filter {
+                    namespace: Some("mod:auth".into()),
+                    ..module()
+                },
+                ..Default::default()
+            },
+            &queries,
+        ),
+        (
+            "filter only",
+            RecallOpts {
+                depth: 0,
+                filter: Filter {
+                    source: Some("src/auth/".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &[""],
+        ),
+    ];
+    for (label, opts, qs) in cases {
+        let _ = s.recall(qs[0], opts.clone()); // warm (first semantic query loads the index)
         let mut times = Vec::new();
         for r in 0..40 {
-            let q = queries[r % queries.len()];
             let t = Instant::now();
-            let out = s.recall(q, opts).unwrap();
+            let out = s.recall(qs[r % qs.len()], opts.clone()).unwrap();
             times.push(t.elapsed());
             assert!(!out.is_empty());
         }
@@ -143,6 +220,15 @@ fn main() {
             pct(times, 0.95)
         );
     }
+
+    // Vector index load (what the first semantic query pays once per server process).
+    let t = Instant::now();
+    let idx = cairn::vector::VecIndex::load(&s.conn).unwrap().unwrap();
+    println!(
+        "vector index load: {} rows in {:.2?}",
+        idx.len(),
+        t.elapsed()
+    );
 
     let mut times = Vec::new();
     for _ in 0..20 {

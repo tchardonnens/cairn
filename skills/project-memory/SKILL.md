@@ -5,13 +5,24 @@ description: How to use cairn, this project's persistent knowledge graph. Use wh
 
 # Working with project memory (cairn)
 
-The session brief at the top of your context is a summary of what earlier sessions learned. Treat it as a warm cache: trust it for orientation, verify anything marked ⚠ before relying on it.
+Memory is pulled, not pushed: nothing from it is in your context until you `recall`. Treat results as a warm cache: trust them for orientation, verify anything marked ⚠ stale before relying on it.
 
 ## Reading: one call, not ten
 
-- Before exploring the codebase for something, `recall` it. One broad query beats several narrow ones: `recall("billing retries and webhooks")` returns matching entities, their facts, relations and neighbors in a single block.
-- Use an exact id (`svc:auth`) for a direct lookup; free text for a topic search.
+Before exploring the codebase for something, `recall` it. One broad query beats several narrow ones: `recall("billing retries and webhooks")` returns matching entities, their facts, relations and neighbors in a single block.
+
+The default `hybrid` mode is right almost always: it fuses exact, keyword and meaning-based matches, and tolerates typos. Reach for something else only when the question calls for it:
+
+| You want | Call |
+|---|---|
+| A known entity | `recall("svc:auth")`: id, alias or name; a direct lookup |
+| A literal string (constant, error message, path fragment) | `mode: "exact"`, or put it in "quotes" inside a hybrid query |
+| Concepts phrased differently from how they were saved | the default already includes meaning; `mode: "semantic"` to force it |
+| Everything about one area | `filter: {"source": "src/auth/"}`, `{"namespace": "svc"}`, `{"related_to": "svc:auth"}` |
+| What changed recently, or what's stale | `filter: {"since": "7d"}`, `filter: {"stale": true}` (no query needed) |
+
 - Raise `depth` (max 2) for "how does X connect to everything", lower `budget_tokens` when you only need a pointer.
+- A `> corrected …` or `> semantic …` line at the top explains how the query was interpreted.
 - An empty result means nothing is cached yet: explore normally, then save what you found.
 
 ## Writing: batch, cite, keep it durable
@@ -26,10 +37,10 @@ Save things a future session would otherwise have to rediscover:
 Skip: transient task state, things obvious from a file name, anything you are unsure of.
 
 Conventions:
-- **Entity ids** are lowercase and namespaced: `svc:auth`, `mod:billing/retry`, `file:src/db.rs`, `concept:idempotency`, `decision:sqlite-over-neo4j`, `person:ina`, `convention:errors`. Reuse ids from the brief or a recall instead of inventing near-duplicates; names and aliases also resolve.
+- **Entity ids** are lowercase and namespaced: `svc:auth`, `mod:billing/retry`, `file:src/db.rs`, `concept:idempotency`, `decision:sqlite-over-neo4j`, `person:ina`, `convention:errors`. Reuse ids from a recall instead of inventing near-duplicates; names and aliases also resolve.
 - **Facts** are short, standalone sentences that still make sense out of context.
 - **Always pass `source`** for facts derived from code or docs: `src/auth/mint.rs`, `src/auth/mint.rs:42`, or a URL. When that file changes in a later commit, the fact is flagged ⚠ stale automatically.
-- Give new entities a `type` and one-line `summary`. Use `pinned: true` sparingly, for the handful of things every session must see.
+- Give new entities a `type` and one-line `summary`. Use `pinned: true` sparingly, for the handful of things that should always rank first.
 
 ## Keeping it correct
 

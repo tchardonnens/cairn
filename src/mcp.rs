@@ -9,26 +9,35 @@ use std::io::{BufRead, Write};
 const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const BRIEF_URI: &str = "cairn://brief";
 
-const INSTRUCTIONS: &str = "cairn is this project's persistent knowledge graph. Knowledge saved here survives \
-across sessions, so check it before re-deriving anything. `recall` returns matching entities, their facts and \
-neighbors in one call: prefer one broad recall over many narrow ones. Save durable findings with a single \
-batched `remember` call. When a fact changes, `supersede` it by #id rather than adding a contradicting one.";
+const INSTRUCTIONS: &str = "Persistent project memory (knowledge graph). Before re-deriving context, `recall` it: \
+one broad query returns entities, facts and neighbors. Save durable findings in one batched `remember`; \
+`supersede` facts by #id when they change.";
 
 pub fn tools() -> Value {
     json!([
       {
         "name": "recall",
         "title": "Recall from project memory",
-        "description": "Search the knowledge graph and return, in one block, the matching entities with their facts (#ids, sources, stale flags), relations, and neighbors up to `depth` hops. Use before exploring code or docs for anything earlier sessions may have learned. Accepts an entity id, alias, or free-text topic.",
+        "description": "Search project memory; returns matching entities with facts (#id, source, ⚠ stale), relations and neighbors in one block. Hybrid by default: exact id/alias and literal matches, keywords (typo-tolerant), and meaning (embeddings), fused. Use `mode` to force one kind, `filter` to narrow by metadata (works without a query too). Check memory before exploring code or docs for things earlier sessions may have learned.",
         "inputSchema": {
           "type": "object",
           "properties": {
-            "query": {"type": "string", "description": "Entity id/alias or free-text topic, e.g. 'svc:auth' or 'how sessions are refreshed'"},
+            "query": {"type": "string", "description": "Entity id/alias, keywords, or a natural-language question. Put literal strings in \"quotes\" to require them exactly. Optional when `filter` is given."},
+            "mode": {"type": "string", "enum": ["hybrid", "exact", "keyword", "semantic"], "default": "hybrid", "description": "exact = id/alias equality and literal substrings only; keyword = words (stemmed, typo-corrected); semantic = embedding similarity"},
+            "filter": {"type": "object", "description": "Metadata constraints, all optional and combined with AND", "properties": {
+              "type": {"description": "Entity type or list of types", "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
+              "namespace": {"type": "string", "description": "Id prefix: 'svc' means 'svc:*'"},
+              "source": {"type": "string", "description": "Facts whose source starts with this path/URL, e.g. 'src/auth/'"},
+              "related_to": {"type": "string", "description": "This entity and its direct neighbors"},
+              "since": {"type": "string", "description": "Changed since: '12h', '7d', '2w', '2026-10-01'"},
+              "stale": {"type": "boolean"},
+              "pinned": {"type": "boolean"}
+            }},
+            "case_sensitive": {"type": "boolean", "default": false, "description": "For literal matches"},
             "depth": {"type": "integer", "minimum": 0, "maximum": 2, "default": 1, "description": "Neighborhood hops to include"},
             "limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 6, "description": "Max matching entities"},
             "budget_tokens": {"type": "integer", "minimum": 200, "maximum": 20000, "default": 1500, "description": "Approximate size cap of the result"}
-          },
-          "required": ["query"]
+          }
         },
         "annotations": {"readOnlyHint": true, "idempotentHint": false, "openWorldHint": false}
       },
@@ -42,7 +51,7 @@ pub fn tools() -> Value {
             "entities": {"type": "array", "items": {"type": "object", "properties": {
               "id": {"type": "string"}, "name": {"type": "string"}, "type": {"type": "string", "description": "e.g. service, module, file, concept, decision, person, convention"},
               "summary": {"type": "string", "description": "One line: what it is"}, "aliases": {"type": "array", "items": {"type": "string"}},
-              "pinned": {"type": "boolean", "description": "Always include in the session brief"}
+              "pinned": {"type": "boolean", "description": "Rank first in listings and the optional session brief"}
             }, "required": ["id"]}},
             "observations": {"type": "array", "items": {"type": "object", "properties": {
               "entity": {"type": "string"}, "text": {"type": "string"}, "source": {"type": "string"}
@@ -100,16 +109,31 @@ pub fn call_tool(store: &mut Store, name: &str, args: &Value) -> Result<String, 
     let e = |err: Box<dyn std::error::Error + Send + Sync>| err.to_string();
     match name {
         "recall" => {
-            let query = s("query")
-                .filter(|q| !q.trim().is_empty())
-                .ok_or("`query` is required")?;
+            let query = s("query").unwrap_or("");
             let d = RecallOpts::default();
+            let mode = match args.get("mode") {
+                None | Some(Value::Null) => d.mode,
+                Some(m) => serde_json::from_value(m.clone()).map_err(|_| {
+                    "`mode` must be one of hybrid, exact, keyword, semantic".to_string()
+                })?,
+            };
+            let filter = match args.get("filter") {
+                None | Some(Value::Null) => d.filter.clone(),
+                Some(f) => serde_json::from_value(f.clone())
+                    .map_err(|err| format!("invalid filter: {err}"))?,
+            };
             let opts = RecallOpts {
                 depth: n("depth").map(|v| v.min(2) as u8).unwrap_or(d.depth),
                 limit: n("limit").map(|v| v as usize).unwrap_or(d.limit),
                 budget_tokens: n("budget_tokens")
                     .map(|v| v as usize)
                     .unwrap_or(d.budget_tokens),
+                mode,
+                filter,
+                case_sensitive: args
+                    .get("case_sensitive")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             };
             store.recall(query, opts).map_err(e)
         }
