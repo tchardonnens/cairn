@@ -13,9 +13,15 @@ struct Client {
 
 impl Client {
     fn start(db: &std::path::Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_cairn"))
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cairn"));
+        cmd.env("CAIRN_DB", db);
+        Self::spawn(cmd)
+    }
+
+    /// Spawn `cairn serve` from a prepared command (env, cwd), embeddings on `hash`.
+    fn spawn(mut cmd: Command) -> Self {
+        let mut child = cmd
             .arg("serve")
-            .env("CAIRN_DB", db)
             .env("CAIRN_EMBED", "hash")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -30,6 +36,31 @@ impl Client {
             stdout,
             next_id: 1,
         }
+    }
+
+    /// Spawn a prepared command as-is (it must run `cairn serve` itself).
+    fn spawn_raw(mut cmd: Command) -> Self {
+        let mut child = cmd
+            .env("CAIRN_EMBED", "hash")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Client {
+            child,
+            stdin,
+            stdout,
+            next_id: 1,
+        }
+    }
+
+    fn read(&mut self) -> Value {
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
     }
 
     fn send(&mut self, msg: &Value) {
@@ -211,4 +242,137 @@ fn recall_tool_accepts_modes_and_filters() {
     assert!(err && out.contains("since"), "{out}");
     let (out, err) = c.call("recall", json!({}));
     assert!(err && out.contains("query"), "{out}");
+}
+
+/// A command for `cairn serve` with no location hints, started from `cwd`.
+fn bare_command(cwd: &std::path::Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cairn"));
+    cmd.current_dir(cwd)
+        .env_remove("CAIRN_DB")
+        .env_remove("CAIRN_PROJECT_DIR")
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .env_remove("CAIRN_HOST")
+        .env_remove("XDG_DATA_HOME");
+    cmd
+}
+
+fn fake_plugin_dir(base: &std::path::Path) -> std::path::PathBuf {
+    let d = base.join(".codex/plugins/cache/cairn/cairn/local");
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn project_comes_from_client_roots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("my project");
+    std::fs::create_dir_all(&project).unwrap();
+    let plugin = fake_plugin_dir(tmp.path());
+    let mut c = Client::spawn(bare_command(&plugin));
+
+    c.request(
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {"roots": {"listChanged": true}}}),
+    );
+    c.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    // The server asks for the workspace...
+    let req = c.read();
+    assert_eq!(req["method"], "roots/list", "{req}");
+    // ...and we answer with a percent-encoded file URI.
+    let uri = format!("file://{}", project.display()).replace(' ', "%20");
+    c.send(&json!({"jsonrpc": "2.0", "id": req["id"], "result": {"roots": [{"uri": uri, "name": "my project"}]}}));
+
+    let (out, err) = c.call(
+        "remember",
+        json!({"observations": [{"entity": "x", "text": "stored in the project"}]}),
+    );
+    assert!(!err, "{out}");
+    assert!(
+        project.join(".cairn/graph.db").exists(),
+        "graph lives in the reported project"
+    );
+    assert!(
+        !plugin.join(".cairn").exists(),
+        "nothing written inside the plugin"
+    );
+}
+
+#[test]
+fn no_roots_request_without_client_support_or_when_location_is_pinned() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut c = Client::start(&tmp.path().join("g.db"));
+    c.request(
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {"roots": {}}}),
+    );
+    c.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    // CAIRN_DB pins the location: the next line must be the ping response, not a roots request.
+    let pong = c.request("ping", json!({}));
+    assert!(pong["result"].is_object(), "{pong}");
+}
+
+/// Start `cairn serve` the way Codex does: from inside the plugin directory, as the
+/// child of a host process whose working directory is `host_cwd`.
+fn hosted_command(host_cwd: &std::path::Path, plugin: &std::path::Path) -> Command {
+    // The outer shell stays alive as the parent (cwd = host_cwd); the subshell moves into
+    // the plugin and execs the server, like Codex's `cwd: "./"` launch.
+    let mut sh = Command::new("sh");
+    sh.current_dir(host_cwd)
+        .arg("-c")
+        .arg(r#"(cd "$CAIRN_PLUGIN_DIR" && exec "$CAIRN_EXE" serve) ; :"#)
+        .env_remove("CAIRN_DB")
+        .env_remove("CAIRN_PROJECT_DIR")
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .env_remove("XDG_DATA_HOME")
+        .env("CAIRN_PLUGIN_DIR", plugin)
+        .env("CAIRN_EXE", env!("CARGO_BIN_EXE_cairn"))
+        .env("CAIRN_HOST", "codex");
+    sh
+}
+
+#[test]
+fn codex_launch_finds_project_from_host_process() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let plugin = fake_plugin_dir(tmp.path());
+    let mut c = Client::spawn_raw(hosted_command(&project, &plugin));
+    c.request(
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {"elicitation": {}}}),
+    );
+    c.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let (out, err) = c.call(
+        "remember",
+        json!({"observations": [{"entity": "x", "text": "found via the host process"}]}),
+    );
+    assert!(!err, "{out}");
+    assert!(
+        project.join(".cairn/graph.db").exists(),
+        "graph lives in the host's project"
+    );
+    assert!(!plugin.join(".cairn").exists());
+}
+
+#[test]
+fn never_stores_memory_inside_a_plugin_install() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let plugin = fake_plugin_dir(tmp.path());
+    // Host and server both inside the plugin: no signal anywhere.
+    let mut cmd = hosted_command(&plugin, &plugin);
+    cmd.env("HOME", &home);
+    let mut c = Client::spawn_raw(cmd);
+    c.request("initialize", json!({"protocolVersion": "2025-06-18"}));
+    let (out, err) = c.call(
+        "remember",
+        json!({"observations": [{"entity": "x", "text": "nowhere else to go"}]}),
+    );
+    assert!(!err, "{out}");
+    assert!(
+        home.join(".local/share/cairn/global.db").exists(),
+        "falls back to the global graph"
+    );
+    assert!(!plugin.join(".cairn").exists());
 }

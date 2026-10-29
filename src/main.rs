@@ -67,13 +67,18 @@ fn run() -> db::Result<ExitCode> {
     let rest = &args[args.len().min(1)..];
     match cmd {
         "serve" => {
-            let store = hooks::open_store(None)?;
-            let path = db::resolve_db_path(Some(&store.root));
-            eprintln!("cairn: serving {}", path.display());
-            // The model loads in the background; searches skip the semantic channel until it's ready.
+            // The model loads in the background right away; searches skip the semantic
+            // channel until it's ready. The store opens on the first tool call, once the
+            // client has had a chance to report its workspace (MCP roots).
             let handle = EmbedHandle::load_in_background();
-            let notify = embed::spawn_worker(path, store.root.clone(), handle.clone());
-            mcp::serve(store.with_embedder(handle).with_notify(notify))?;
+            let open = move |hint: Option<&std::path::Path>| -> db::Result<cairn::store::Store> {
+                let store = hooks::open_store(hint)?;
+                let path = db::resolve_db_path(hint);
+                eprintln!("cairn: serving {}", path.display());
+                let notify = embed::spawn_worker(path, store.root.clone(), handle.clone());
+                Ok(store.with_embedder(handle.clone()).with_notify(notify))
+            };
+            mcp::serve(mcp::Server::new(Box::new(open)))?;
         }
         "brief" => {
             let store = hooks::open_store(None)?;
@@ -171,6 +176,7 @@ fn run() -> db::Result<ExitCode> {
 }
 
 fn main() -> ExitCode {
+    cairn::config::load();
     match run() {
         Ok(code) => code,
         Err(e) => {

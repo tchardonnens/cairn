@@ -31,7 +31,7 @@ fn env_usize(key: &str, default: usize) -> usize {
 
 pub fn open_store(project: Option<&Path>) -> db::Result<Store> {
     let root = db::project_root(project);
-    let path = db::resolve_db_path(Some(&root));
+    let path = db::resolve_db_path(project);
     let conn = db::open(&path)?;
     db::ensure_gitignore(&path);
     Ok(Store::new(conn, root))

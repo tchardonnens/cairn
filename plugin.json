@@ -1,0 +1,26 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "cairn",
+  "version": "0.2.0",
+  "description": "Persistent knowledge graph memory for agents: a low-latency Rust MCP server on SQLite with hybrid search (exact, typo-tolerant keyword, semantic) and git-aware staleness.",
+  "author": { "name": "Thomas Chardonnens", "url": "https://github.com/tchardonnens" },
+  "homepage": "https://github.com/tchardonnens/cairn",
+  "repository": "https://github.com/tchardonnens/cairn",
+  "license": "MIT",
+  "keywords": ["memory", "knowledge-graph", "mcp", "sqlite", "search"],
+  "extensions": {
+    "com.openai": {
+      "hooks": "./hooks/hooks.json",
+      "interface": {
+        "displayName": "cairn: project memory",
+        "shortDescription": "Knowledge graph memory your agents can recall and update",
+        "longDescription": "cairn caches what agents learn about a project (entities, facts, relations) in a local SQLite graph and serves it over MCP. One recall call combines exact, keyword and semantic search with metadata filters, so sessions stop re-deriving context. Facts cite their sources and are flagged stale when those files change in git.",
+        "developerName": "Thomas Chardonnens",
+        "category": "Productivity",
+        "capabilities": ["Read", "Write"],
+        "websiteURL": "https://github.com/tchardonnens/cairn",
+        "defaultPrompt": ["Recall what project memory knows about this codebase's architecture"]
+      }
+    }
+  }
+}

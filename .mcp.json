@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "cairn": {
+      "type": "stdio",
+      "command": "sh",
+      "args": [
+        "./scripts/cairn",
+        "serve"
+      ],
+      "cwd": "./",
+      "env": {
+        "CAIRN_HOST": "codex"
+      }
+    }
+  }
+}

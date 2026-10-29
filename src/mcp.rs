@@ -5,6 +5,7 @@ use crate::brief::{DEFAULT_BUDGET_TOKENS, brief};
 use crate::store::{RecallOpts, RememberIn, Store};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 
 const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const BRIEF_URI: &str = "cairn://brief";
@@ -182,57 +183,181 @@ pub fn call_tool(store: &mut Store, name: &str, args: &Value) -> Result<String, 
     }
 }
 
-/// Handle one JSON-RPC message. Returns the response, or `None` for notifications.
-pub fn handle(store: &mut Store, msg: &Value) -> Option<Value> {
-    let id = msg.get("id").cloned()?; // no id: notification, nothing to answer
-    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
-    let params = msg.get("params").cloned().unwrap_or(Value::Null);
-    let result: Result<Value, (i64, String)> = match method {
-        "initialize" => {
-            let requested = params.get("protocolVersion").and_then(Value::as_str).unwrap_or("");
-            let version = if SUPPORTED_VERSIONS.contains(&requested) { requested } else { SUPPORTED_VERSIONS[0] };
-            Ok(json!({
-                "protocolVersion": version,
-                "capabilities": {"tools": {"listChanged": false}, "resources": {"listChanged": false}},
-                "serverInfo": {"name": "cairn", "title": "cairn project memory", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": INSTRUCTIONS
-            }))
-        }
-        "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools": tools()})),
-        "tools/call" => {
-            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let (text, is_error) = match call_tool(store, name, &args) {
-                Ok(t) => (t, false),
-                Err(m) => (m, true),
-            };
-            Ok(json!({"content": [{"type": "text", "text": text}], "isError": is_error}))
-        }
-        "resources/list" => Ok(json!({"resources": [{
-            "uri": BRIEF_URI, "name": "brief", "title": "Project memory brief",
-            "description": "Token-budgeted summary of the most useful cached knowledge", "mimeType": "text/markdown"
-        }]})),
-        "resources/templates/list" => Ok(json!({"resourceTemplates": []})),
-        "resources/read" => match params.get("uri").and_then(Value::as_str) {
-            Some(BRIEF_URI) => brief(store, DEFAULT_BUDGET_TOKENS)
-                .map(|text| json!({"contents": [{"uri": BRIEF_URI, "mimeType": "text/markdown", "text": text}]}))
-                .map_err(|err| (-32603, err.to_string())),
-            Some(other) => Err((-32002, format!("resource not found: {other}"))),
-            None => Err((-32602, "missing uri".into())),
-        },
-        "prompts/list" => Ok(json!({"prompts": []})),
-        _ => Err((-32601, format!("method not found: {method}"))),
-    };
-    Some(match result {
-        Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
-        Err((code, message)) => {
-            json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
-        }
-    })
+/// Opens the project's store, given the workspace the client reported (if any).
+pub type Opener = Box<dyn FnMut(Option<&Path>) -> crate::db::Result<Store>>;
+
+const ROOTS_REQUEST_ID: &str = "cairn-roots";
+
+/// MCP server state. The store opens lazily on the first call that needs it, so the
+/// project can come from the client's workspace roots (`roots/list`): hosts like Codex
+/// start plugin servers inside the plugin directory and pass no project variable.
+pub struct Server {
+    open: Opener,
+    store: Option<Store>,
+    roots_hint: Option<PathBuf>,
+    client_roots: bool,
 }
 
-pub fn serve(mut store: Store) -> std::io::Result<()> {
+impl Server {
+    pub fn new(open: Opener) -> Self {
+        Self {
+            open,
+            store: None,
+            roots_hint: None,
+            client_roots: false,
+        }
+    }
+
+    /// A server over an already-open store (tests, embedding).
+    pub fn with_store(store: Store) -> Self {
+        let mut s = Self::new(Box::new(|_| Err("store already open".into())));
+        s.store = Some(store);
+        s
+    }
+
+    fn store(&mut self) -> Result<&mut Store, String> {
+        if self.store.is_none() {
+            let st = (self.open)(self.roots_hint.as_deref())
+                .map_err(|e| format!("can't open project memory: {e}"))?;
+            self.store = Some(st);
+        }
+        Ok(self.store.as_mut().expect("just opened"))
+    }
+
+    /// Process one incoming message. Returns what to send back: a response, and
+    /// sometimes a request of our own (`roots/list`).
+    pub fn on_message(&mut self, msg: &Value) -> Vec<Value> {
+        let method = msg.get("method").and_then(Value::as_str);
+        let Some(method) = method else {
+            // A response to one of our requests.
+            if msg.get("id") == Some(&json!(ROOTS_REQUEST_ID)) {
+                self.roots_hint = parse_roots(msg);
+                let _ = self.store();
+            }
+            return vec![];
+        };
+        if matches!(
+            method,
+            "notifications/initialized" | "notifications/roots/list_changed"
+        ) {
+            if self.client_roots && self.store.is_none() && !crate::db::explicit_location() {
+                return vec![
+                    json!({"jsonrpc": "2.0", "id": ROOTS_REQUEST_ID, "method": "roots/list"}),
+                ];
+            }
+            // Nothing to wait for: open now, so embedding the backlog starts right away.
+            // Errors resurface on the first tool call.
+            if method == "notifications/initialized" {
+                let _ = self.store();
+            }
+            return vec![];
+        }
+        let Some(id) = msg.get("id").cloned() else {
+            return vec![];
+        }; // other notifications
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        let result = self.respond(method, &params);
+        vec![match result {
+            Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
+            Err((code, message)) => {
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+            }
+        }]
+    }
+
+    fn respond(&mut self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
+        match method {
+            "initialize" => {
+                self.client_roots = params
+                    .pointer("/capabilities/roots")
+                    .is_some_and(Value::is_object);
+                let requested = params
+                    .get("protocolVersion")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let version = if SUPPORTED_VERSIONS.contains(&requested) {
+                    requested
+                } else {
+                    SUPPORTED_VERSIONS[0]
+                };
+                Ok(json!({
+                    "protocolVersion": version,
+                    "capabilities": {"tools": {"listChanged": false}, "resources": {"listChanged": false}},
+                    "serverInfo": {"name": "cairn", "title": "cairn project memory", "version": env!("CARGO_PKG_VERSION")},
+                    "instructions": INSTRUCTIONS
+                }))
+            }
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({"tools": tools()})),
+            "tools/call" => {
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let (text, is_error) = match self.store() {
+                    Ok(store) => match call_tool(store, name, &args) {
+                        Ok(t) => (t, false),
+                        Err(m) => (m, true),
+                    },
+                    Err(m) => (m, true),
+                };
+                Ok(json!({"content": [{"type": "text", "text": text}], "isError": is_error}))
+            }
+            "resources/list" => Ok(json!({"resources": [{
+                "uri": BRIEF_URI, "name": "brief", "title": "Project memory brief",
+                "description": "Token-budgeted summary of the most useful cached knowledge", "mimeType": "text/markdown"
+            }]})),
+            "resources/templates/list" => Ok(json!({"resourceTemplates": []})),
+            "resources/read" => match params.get("uri").and_then(Value::as_str) {
+                Some(BRIEF_URI) => {
+                    let store = self.store().map_err(|m| (-32603, m))?;
+                    brief(store, DEFAULT_BUDGET_TOKENS)
+                        .map(|text| json!({"contents": [{"uri": BRIEF_URI, "mimeType": "text/markdown", "text": text}]}))
+                        .map_err(|err| (-32603, err.to_string()))
+                }
+                Some(other) => Err((-32002, format!("resource not found: {other}"))),
+                None => Err((-32602, "missing uri".into())),
+            },
+            "prompts/list" => Ok(json!({"prompts": []})),
+            _ => Err((-32601, format!("method not found: {method}"))),
+        }
+    }
+}
+
+/// First `file://` root from a `roots/list` response, as a local path.
+fn parse_roots(msg: &Value) -> Option<PathBuf> {
+    msg.pointer("/result/roots")?
+        .as_array()?
+        .iter()
+        .find_map(|r| {
+            let uri = r.get("uri")?.as_str()?;
+            let rest = uri.strip_prefix("file://")?;
+            let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+            let path = PathBuf::from(percent_decode(rest));
+            path.is_dir().then_some(path)
+        })
+}
+
+fn percent_decode(s: &str) -> String {
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len()
+            && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push(h << 4 | l);
+                i += 3;
+                continue;
+            }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn serve(mut server: Server) -> std::io::Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
     let mut line = String::new();
@@ -255,13 +380,32 @@ pub fn serve(mut store: Store) -> std::io::Result<()> {
                 continue;
             }
         };
-        let responses: Vec<Value> = match &parsed {
-            Value::Array(batch) => batch.iter().filter_map(|m| handle(&mut store, m)).collect(),
-            m => handle(&mut store, m).into_iter().collect(),
+        let out: Vec<Value> = match &parsed {
+            Value::Array(batch) => batch.iter().flat_map(|m| server.on_message(m)).collect(),
+            m => server.on_message(m),
         };
-        for r in responses {
+        for r in out {
             writeln!(stdout, "{r}")?;
         }
         stdout.flush()?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_file_uris() {
+        assert_eq!(
+            percent_decode("/home/me/My%20Project"),
+            "/home/me/My Project"
+        );
+        assert_eq!(percent_decode("/a%2"), "/a%2");
+        assert_eq!(percent_decode("/caf%C3%A9/%é"), "/café/%é");
+        let tmp = std::env::temp_dir();
+        let uri = format!("file://{}", tmp.display());
+        let msg = json!({"id": ROOTS_REQUEST_ID, "result": {"roots": [{"uri": "https://not-a-file"}, {"uri": uri}]}});
+        assert_eq!(parse_roots(&msg), Some(tmp));
     }
 }

@@ -10,6 +10,7 @@
 //! - [`hooks`]: Claude Code hook entry points
 
 pub mod brief;
+pub mod config;
 pub mod db;
 pub mod embed;
 pub mod git;

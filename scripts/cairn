@@ -3,8 +3,9 @@
 # Finds the cairn binary; if none exists yet, builds it once in the background
 # (into the plugin's persistent data dir) and lets the session continue.
 
-ROOT="${CLAUDE_PLUGIN_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
-DATA="${CLAUDE_PLUGIN_DATA:-$HOME/.local/share/cairn}"
+# Claude Code sets CLAUDE_PLUGIN_*, Codex sets PLUGIN_* (and CLAUDE_PLUGIN_* for hooks).
+ROOT="${CLAUDE_PLUGIN_ROOT:-${PLUGIN_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}}"
+DATA="${CLAUDE_PLUGIN_DATA:-${PLUGIN_DATA:-$HOME/.local/share/cairn}}"
 
 for c in "$CAIRN_BIN" "$DATA/bin/cairn" "$ROOT/target/release/cairn" "$(command -v cairn 2>/dev/null)"; do
   if [ -n "$c" ] && [ -x "$c" ] && [ "$c" != "$0" ]; then

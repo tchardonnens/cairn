@@ -179,24 +179,106 @@ fn retry_busy<T>(mut f: impl FnMut() -> rusqlite::Result<T>) -> rusqlite::Result
 
 /// Where this process should keep its graph.
 ///
-/// Order: `$CAIRN_DB`, then `<project root>/.cairn/graph.db`, where the project
-/// directory comes from `$CAIRN_PROJECT_DIR`, `$CLAUDE_PROJECT_DIR` or the current
-/// directory, widened to the enclosing git root when there is one.
+/// Order: `$CAIRN_DB`; else `<project root>/.cairn/graph.db` (see [`project_root`]);
+/// else, when no project can be identified, one global graph at
+/// `$XDG_DATA_HOME/cairn/global.db` (default `~/.local/share/cairn/global.db`).
 pub fn resolve_db_path(project_hint: Option<&Path>) -> PathBuf {
     if let Some(p) = env_path("CAIRN_DB") {
         return p;
     }
-    project_root(project_hint).join(".cairn").join("graph.db")
+    match detect_project(project_hint) {
+        Some(root) => root.join(".cairn").join("graph.db"),
+        None => global_db(),
+    }
 }
 
+/// The project this process serves, for source paths and git staleness. Falls back to
+/// the home directory when only the global graph applies.
 pub fn project_root(project_hint: Option<&Path>) -> PathBuf {
-    let start = project_hint
+    detect_project(project_hint)
+        .or_else(|| env_path("HOME"))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Find the user's project, widened to its git root.
+///
+/// First match wins:
+/// 1. a hint from the MCP client (`roots/list`), `$CAIRN_PROJECT_DIR`, `$CLAUDE_PROJECT_DIR`;
+/// 2. the working directory, unless it is inside an installed plugin;
+/// 3. the parent process's working directory. Hosts like Codex start plugin servers
+///    inside the plugin directory with no project variable and no roots, but the
+///    host process itself runs in the project.
+///
+/// A location inside an installed plugin is never a project (memory stored there would
+/// be wiped by the next update), and neither is `/` or the home directory itself.
+/// `None` means: use the global graph.
+pub fn detect_project(project_hint: Option<&Path>) -> Option<PathBuf> {
+    let explicit = project_hint
         .map(Path::to_path_buf)
         .or_else(|| env_path("CAIRN_PROJECT_DIR"))
-        .or_else(|| env_path("CLAUDE_PROJECT_DIR"))
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."));
-    find_git_root(&start).unwrap_or(start)
+        .or_else(|| env_path("CLAUDE_PROJECT_DIR"));
+    let start = match explicit {
+        Some(p) => p,
+        None => {
+            let cwd = std::env::current_dir().ok();
+            match cwd.filter(|c| !is_plugin_install(c)) {
+                Some(c) => c,
+                None => parent_cwd().filter(|p| plausible_project(p))?,
+            }
+        }
+    };
+    let root = find_git_root(&start).unwrap_or(start);
+    (!is_plugin_install(&root)).then_some(root)
+}
+
+fn plausible_project(p: &Path) -> bool {
+    p.parent().is_some() && env_path("HOME").as_deref() != Some(p) && !is_plugin_install(p)
+}
+
+/// Working directory of the process that started us (the host agent).
+pub fn parent_cwd() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        let ppid = std::os::unix::process::parent_id();
+        if let Ok(p) = std::fs::read_link(format!("/proc/{ppid}/cwd")) {
+            return Some(p);
+        }
+        // macOS and other BSDs: no /proc. `lsof -Fn` prints the path on an `n` line.
+        let out = std::process::Command::new("lsof")
+            .args(["-a", "-d", "cwd", "-p", &ppid.to_string(), "-Fn"])
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|l| l.strip_prefix('n'))
+            .map(PathBuf::from)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// True for directories where hosts install plugins (Claude Code, Codex).
+pub fn is_plugin_install(p: &Path) -> bool {
+    let s = p.to_string_lossy().replace('\\', "/");
+    ["/.claude/plugins/", "/.codex/plugins/", "/plugins/cache/"]
+        .iter()
+        .any(|m| s.contains(m))
+}
+
+/// True when the environment pins the graph's location, so client roots aren't needed.
+pub fn explicit_location() -> bool {
+    env_path("CAIRN_DB").is_some()
+        || env_path("CAIRN_PROJECT_DIR").is_some()
+        || env_path("CLAUDE_PROJECT_DIR").is_some()
+}
+
+fn global_db() -> PathBuf {
+    let base = env_path("XDG_DATA_HOME")
+        .or_else(|| env_path("HOME").map(|h| h.join(".local").join("share")))
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("cairn").join("global.db")
 }
 
 fn env_path(key: &str) -> Option<PathBuf> {

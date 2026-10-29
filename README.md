@@ -105,16 +105,23 @@ The brief is also available on demand as the MCP resource `cairn://brief`.
 
 ## Install
 
-### As a Claude Code plugin
+### Claude Code
 
 ```bash
-/plugin marketplace add <path-or-github-owner/cairn>
+/plugin marketplace add tchardonnens/cairn
 /plugin install cairn@cairn
 ```
 
-The plugin bundles the MCP server, the `SessionStart` hook (staleness refresh, injection per `CAIRN_BRIEF`), an opt-in `Stop` hook, and the `project-memory` skill. The first session compiles the binary in the background into the plugin's data directory. To skip that, prebuild it with `cargo install --path .`.
+### Codex
 
-### As a plain MCP server
+```bash
+codex plugin marketplace add tchardonnens/cairn
+codex plugin add cairn@cairn
+```
+
+Both hosts share the skill, the hooks and the launcher. Claude Code reads `.claude-plugin/`; Codex reads the portable `plugin.json` and `mcp.json` at the root, and `.agents/plugins/marketplace.json`. The first session builds the binary in the background with `cargo` into the plugin's data directory. To skip that, prebuild it with `cargo install --path .`.
+
+### Any other MCP client
 
 ```bash
 cargo install --path .
@@ -126,7 +133,27 @@ cargo install --path .
 
 ## Where the graph lives
 
-`<project root>/.cairn/graph.db`. The project root is the enclosing git repo of `$CAIRN_PROJECT_DIR`, `$CLAUDE_PROJECT_DIR` or the working directory. A `.cairn/.gitignore` keeps it out of version control; delete that file to share the graph with your team through git. Set `CAIRN_DB=/some/path.db` for one global graph.
+`<project root>/.cairn/graph.db`, where the project root is the git root of the first of:
+
+1. the workspace the MCP client reports (`roots/list`), `$CAIRN_PROJECT_DIR`, or `$CLAUDE_PROJECT_DIR`;
+2. the server's working directory, unless it is inside an installed plugin;
+3. the working directory of the host process. Codex starts plugin servers inside the plugin directory, with no project variable and no roots, but the `codex` process itself runs in your project.
+
+Memory is never stored inside an installed plugin, where the next update would wipe it. When no project can be identified (for example a host app whose process isn't in your project), cairn uses one global graph at `~/.local/share/cairn/global.db`. Set `CAIRN_DB` to choose a file explicitly.
+
+A `.cairn/.gitignore` keeps the graph out of version control; delete it to share the graph through git.
+
+### Settings under Codex
+
+Codex passes plugin servers only a fixed set of environment variables, so `CAIRN_*` variables from your shell don't reach the server. Put settings in `~/.config/cairn/env` instead, which works for every host:
+
+```bash
+# ~/.config/cairn/env  (only CAIRN_*, HF_* and proxy variables are read; real env vars win)
+CAIRN_EMBED=http
+CAIRN_EMBED_URL=https://api.mistral.ai/v1/embeddings
+CAIRN_EMBED_MODEL=mistral-embed
+CAIRN_EMBED_API_KEY=...
+```
 
 ## Tools
 
@@ -161,9 +188,10 @@ cairn reindex | brief [--budget N] | stats | refresh | path | hook <session-star
 ## Development
 
 ```bash
-cargo test                                   # 39 tests: unit, store, search (incl. a synthetic Model2Vec model and a concurrency stress test), git, MCP over stdio
+cargo test                                   # 45 tests: unit, store, search (incl. a synthetic Model2Vec model and a concurrency stress test), git, MCP over stdio (incl. project detection)
 cargo run --release --example bench          # latency, 20k entities / 100k facts
 claude plugin validate .
+codex plugin marketplace add . && codex plugin add cairn@cairn   # local install into Codex
 ```
 
 ## License
