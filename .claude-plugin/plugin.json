@@ -1,0 +1,16 @@
+{
+  "name": "cairn",
+  "displayName": "cairn: project memory",
+  "version": "0.1.0",
+  "description": "Persistent knowledge graph memory for agents: a low-latency Rust MCP server on SQLite, with the session brief injected at startup and git-aware staleness.",
+  "author": { "name": "Thomas Chardonnens" },
+  "license": "MIT",
+  "keywords": ["memory", "knowledge-graph", "mcp", "sqlite", "context"],
+  "mcpServers": {
+    "cairn": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/scripts/cairn",
+      "args": ["serve"],
+      "env": { "CAIRN_PROJECT_DIR": "${CLAUDE_PROJECT_DIR}" }
+    }
+  }
+}

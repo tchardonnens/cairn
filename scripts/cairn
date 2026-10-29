@@ -1,0 +1,35 @@
+#!/bin/sh
+# Launcher used by the plugin's MCP server and hooks.
+# Finds the cairn binary; if none exists yet, builds it once in the background
+# (into the plugin's persistent data dir) and lets the session continue.
+
+ROOT="${CLAUDE_PLUGIN_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
+DATA="${CLAUDE_PLUGIN_DATA:-$HOME/.local/share/cairn}"
+
+for c in "$CAIRN_BIN" "$DATA/bin/cairn" "$ROOT/target/release/cairn" "$(command -v cairn 2>/dev/null)"; do
+  if [ -n "$c" ] && [ -x "$c" ] && [ "$c" != "$0" ]; then
+    exec "$c" "$@"
+  fi
+done
+
+# No binary. Hooks must never break the session, so they exit 0 quietly.
+if command -v cargo >/dev/null 2>&1; then
+  mkdir -p "$DATA"
+  LOCK="$DATA/build.lock"
+  if mkdir "$LOCK" 2>/dev/null; then
+    (
+      cargo install --path "$ROOT" --root "$DATA" --locked >"$DATA/build.log" 2>&1
+      rmdir "$LOCK"
+    ) </dev/null >/dev/null 2>&1 &
+  fi
+  if [ "$1" = "hook" ] && [ "$2" = "session-start" ]; then
+    printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"cairn (project memory) is compiling for the first time; its tools will be available in the next session."}}'
+  fi
+  [ "$1" = "hook" ] && exit 0
+  echo "cairn: building the binary (first run); see $DATA/build.log. Restart the session when it finishes." >&2
+  exit 1
+fi
+
+[ "$1" = "hook" ] && exit 0
+echo "cairn: binary not found and cargo is unavailable. Install with: cargo install --path \"$ROOT\"" >&2
+exit 127

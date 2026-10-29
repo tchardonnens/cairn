@@ -1,0 +1,11 @@
+{
+  "name": "cairn",
+  "owner": { "name": "Thomas Chardonnens" },
+  "plugins": [
+    {
+      "name": "cairn",
+      "source": "./",
+      "description": "Persistent knowledge graph memory for agents (Rust MCP server on SQLite)"
+    }
+  ]
+}

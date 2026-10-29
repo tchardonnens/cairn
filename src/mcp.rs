@@ -1,0 +1,243 @@
+//! Minimal synchronous MCP server over stdio (newline-delimited JSON-RPC 2.0).
+//! No async runtime: one request at a time, which is all a stdio client sends.
+
+use crate::brief::{DEFAULT_BUDGET_TOKENS, brief};
+use crate::store::{RecallOpts, RememberIn, Store};
+use serde_json::{Value, json};
+use std::io::{BufRead, Write};
+
+const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const BRIEF_URI: &str = "cairn://brief";
+
+const INSTRUCTIONS: &str = "cairn is this project's persistent knowledge graph. Knowledge saved here survives \
+across sessions, so check it before re-deriving anything. `recall` returns matching entities, their facts and \
+neighbors in one call: prefer one broad recall over many narrow ones. Save durable findings with a single \
+batched `remember` call. When a fact changes, `supersede` it by #id rather than adding a contradicting one.";
+
+pub fn tools() -> Value {
+    json!([
+      {
+        "name": "recall",
+        "title": "Recall from project memory",
+        "description": "Search the knowledge graph and return, in one block, the matching entities with their facts (#ids, sources, stale flags), relations, and neighbors up to `depth` hops. Use before exploring code or docs for anything earlier sessions may have learned. Accepts an entity id, alias, or free-text topic.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "query": {"type": "string", "description": "Entity id/alias or free-text topic, e.g. 'svc:auth' or 'how sessions are refreshed'"},
+            "depth": {"type": "integer", "minimum": 0, "maximum": 2, "default": 1, "description": "Neighborhood hops to include"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 6, "description": "Max matching entities"},
+            "budget_tokens": {"type": "integer", "minimum": 200, "maximum": 20000, "default": 1500, "description": "Approximate size cap of the result"}
+          },
+          "required": ["query"]
+        },
+        "annotations": {"readOnlyHint": true, "idempotentHint": false, "openWorldHint": false}
+      },
+      {
+        "name": "remember",
+        "title": "Save to project memory",
+        "description": "Save durable knowledge in one batched, idempotent call. Entities are upserted by id (lowercase, namespaced like 'svc:auth', 'file:src/db.rs', 'decision:use-sqlite'). Facts are short standalone statements attached to an entity; give `source` (file path, path:line, or URL) whenever possible so the fact can be flagged stale when that file changes. Relations link entities (rel in snake_case: depends_on, calls, owns, part_of, decided_by, replaces). Unknown entity references are auto-created. Re-saving a known fact re-confirms it.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "entities": {"type": "array", "items": {"type": "object", "properties": {
+              "id": {"type": "string"}, "name": {"type": "string"}, "type": {"type": "string", "description": "e.g. service, module, file, concept, decision, person, convention"},
+              "summary": {"type": "string", "description": "One line: what it is"}, "aliases": {"type": "array", "items": {"type": "string"}},
+              "pinned": {"type": "boolean", "description": "Always include in the session brief"}
+            }, "required": ["id"]}},
+            "observations": {"type": "array", "items": {"type": "object", "properties": {
+              "entity": {"type": "string"}, "text": {"type": "string"}, "source": {"type": "string"}
+            }, "required": ["entity", "text"]}},
+            "relations": {"type": "array", "items": {"type": "object", "properties": {
+              "from": {"type": "string"}, "rel": {"type": "string"}, "to": {"type": "string"}, "source": {"type": "string"}
+            }, "required": ["from", "rel", "to"]}}
+          }
+        },
+        "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+      },
+      {
+        "name": "supersede",
+        "title": "Replace an outdated fact",
+        "description": "Retire a fact that is no longer true (kept as history, no longer recalled), optionally recording its replacement in the same call. Pass `fact_id` (+ `new_text`), or `relation` to retire a link.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "fact_id": {"type": "integer"},
+            "new_text": {"type": "string"},
+            "source": {"type": "string"},
+            "relation": {"type": "object", "properties": {"from": {"type": "string"}, "rel": {"type": "string"}, "to": {"type": "string"}}, "required": ["from", "rel", "to"]}
+          }
+        },
+        "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}
+      },
+      {
+        "name": "confirm",
+        "title": "Confirm stale facts",
+        "description": "Mark facts flagged ⚠ stale as re-verified after checking them against their source.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {"fact_ids": {"type": "array", "items": {"type": "integer"}}},
+          "required": ["fact_ids"]
+        },
+        "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+      },
+      {
+        "name": "forget",
+        "title": "Delete from project memory",
+        "description": "Permanently delete an entity (with its facts and relations) or a single fact. For facts that merely changed, use `supersede` instead. Only use when something was wrong or should never have been saved.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {"entity": {"type": "string"}, "fact_id": {"type": "integer"}}
+        },
+        "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false}
+      }
+    ])
+}
+
+/// Run one tool. Errors come back as `Err(message)` so they reach the model as `isError` results.
+pub fn call_tool(store: &mut Store, name: &str, args: &Value) -> Result<String, String> {
+    let s = |k: &str| args.get(k).and_then(Value::as_str);
+    let n = |k: &str| args.get(k).and_then(Value::as_u64);
+    let e = |err: Box<dyn std::error::Error + Send + Sync>| err.to_string();
+    match name {
+        "recall" => {
+            let query = s("query")
+                .filter(|q| !q.trim().is_empty())
+                .ok_or("`query` is required")?;
+            let d = RecallOpts::default();
+            let opts = RecallOpts {
+                depth: n("depth").map(|v| v.min(2) as u8).unwrap_or(d.depth),
+                limit: n("limit").map(|v| v as usize).unwrap_or(d.limit),
+                budget_tokens: n("budget_tokens")
+                    .map(|v| v as usize)
+                    .unwrap_or(d.budget_tokens),
+            };
+            store.recall(query, opts).map_err(e)
+        }
+        "remember" => {
+            let input: RememberIn = serde_json::from_value(args.clone())
+                .map_err(|err| format!("invalid arguments: {err}"))?;
+            store.remember(&input).map(|r| r.render()).map_err(e)
+        }
+        "supersede" => {
+            if let Some(id) = args.get("fact_id").and_then(Value::as_i64) {
+                store
+                    .supersede_observation(id, s("new_text"), s("source"))
+                    .map_err(e)
+            } else if let Some(r) = args.get("relation") {
+                let g = |k: &str| {
+                    r.get(k)
+                        .and_then(Value::as_str)
+                        .ok_or(format!("relation.{k} is required"))
+                };
+                store
+                    .supersede_relation(g("from")?, g("rel")?, g("to")?)
+                    .map_err(e)
+            } else {
+                Err("pass `fact_id` (optionally with `new_text`) or `relation`".into())
+            }
+        }
+        "confirm" => {
+            let ids: Vec<i64> = args
+                .get("fact_ids")
+                .and_then(Value::as_array)
+                .ok_or("`fact_ids` is required")?
+                .iter()
+                .filter_map(Value::as_i64)
+                .collect();
+            store
+                .confirm(&ids)
+                .map(|c| format!("Confirmed {c} facts."))
+                .map_err(e)
+        }
+        "forget" => match (s("entity"), args.get("fact_id").and_then(Value::as_i64)) {
+            (Some(ent), _) => store.forget_entity(ent).map_err(e),
+            (None, Some(id)) => store.forget_observation(id).map_err(e),
+            _ => Err("pass `entity` or `fact_id`".into()),
+        },
+        other => Err(format!("unknown tool `{other}`")),
+    }
+}
+
+/// Handle one JSON-RPC message. Returns the response, or `None` for notifications.
+pub fn handle(store: &mut Store, msg: &Value) -> Option<Value> {
+    let id = msg.get("id").cloned()?; // no id: notification, nothing to answer
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    let result: Result<Value, (i64, String)> = match method {
+        "initialize" => {
+            let requested = params.get("protocolVersion").and_then(Value::as_str).unwrap_or("");
+            let version = if SUPPORTED_VERSIONS.contains(&requested) { requested } else { SUPPORTED_VERSIONS[0] };
+            Ok(json!({
+                "protocolVersion": version,
+                "capabilities": {"tools": {"listChanged": false}, "resources": {"listChanged": false}},
+                "serverInfo": {"name": "cairn", "title": "cairn project memory", "version": env!("CARGO_PKG_VERSION")},
+                "instructions": INSTRUCTIONS
+            }))
+        }
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({"tools": tools()})),
+        "tools/call" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let (text, is_error) = match call_tool(store, name, &args) {
+                Ok(t) => (t, false),
+                Err(m) => (m, true),
+            };
+            Ok(json!({"content": [{"type": "text", "text": text}], "isError": is_error}))
+        }
+        "resources/list" => Ok(json!({"resources": [{
+            "uri": BRIEF_URI, "name": "brief", "title": "Project memory brief",
+            "description": "Token-budgeted summary of the most useful cached knowledge", "mimeType": "text/markdown"
+        }]})),
+        "resources/templates/list" => Ok(json!({"resourceTemplates": []})),
+        "resources/read" => match params.get("uri").and_then(Value::as_str) {
+            Some(BRIEF_URI) => brief(store, DEFAULT_BUDGET_TOKENS)
+                .map(|text| json!({"contents": [{"uri": BRIEF_URI, "mimeType": "text/markdown", "text": text}]}))
+                .map_err(|err| (-32603, err.to_string())),
+            Some(other) => Err((-32002, format!("resource not found: {other}"))),
+            None => Err((-32602, "missing uri".into())),
+        },
+        "prompts/list" => Ok(json!({"prompts": []})),
+        _ => Err((-32601, format!("method not found: {method}"))),
+    };
+    Some(match result {
+        Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
+        Err((code, message)) => {
+            json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+        }
+    })
+}
+
+pub fn serve(mut store: Store) -> std::io::Result<()> {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout().lock();
+    let mut line = String::new();
+    let mut input = stdin.lock();
+    loop {
+        line.clear();
+        if input.read_line(&mut line)? == 0 {
+            return Ok(()); // client closed stdin
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(err) => {
+                let resp = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("parse error: {err}")}});
+                writeln!(stdout, "{resp}")?;
+                stdout.flush()?;
+                continue;
+            }
+        };
+        let responses: Vec<Value> = match &parsed {
+            Value::Array(batch) => batch.iter().filter_map(|m| handle(&mut store, m)).collect(),
+            m => handle(&mut store, m).into_iter().collect(),
+        };
+        for r in responses {
+            writeln!(stdout, "{r}")?;
+        }
+        stdout.flush()?;
+    }
+}
