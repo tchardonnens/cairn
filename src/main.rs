@@ -20,6 +20,10 @@ USAGE:
   cairn hook session-start      Claude Code SessionStart hook (reads JSON on stdin)
   cairn hook stop               Claude Code Stop hook (active with CAIRN_NUDGE=1)
   cairn hook post-tool-use      Records pull requests the agent acts on (reads JSON on stdin)
+  cairn backup                  Snapshot this project's graph now
+  cairn backup list             Snapshots of this project's graph, newest first
+  cairn backup restore <FILE|latest>  Restore a snapshot (the current graph is snapshotted first)
+  cairn export [--out FILE]     The graph as JSON lines (entities, facts, relations; with history)
   cairn pr list [--all]         Pull requests tracked for this project, by state
   cairn pr record <PR> [-R o/r] Track a PR now: URL, number or branch (uses gh when present)
   cairn pr sync                 Re-check open PRs with gh (also runs in the background at session start)
@@ -35,7 +39,11 @@ ENV:
   CAIRN_EMBED_URL     OpenAI-compatible embeddings endpoint (http)
   CAIRN_EMBED_API_KEY Bearer token for the endpoint (http)
   CAIRN_MIN_SIM       Minimum cosine similarity for semantic hits (default 0.3)
-  CAIRN_NUDGE=1       Enable the Stop-hook reminder to save findings";
+  CAIRN_NUDGE=1       Enable the Stop-hook reminder to save findings
+  CAIRN_BACKUP=off    Disable automatic hourly backups
+  CAIRN_BACKUP_DIR    Backup folder (default ~/.local/share/cairn/backups)
+  CAIRN_BACKUP_EVERY  Minimum time between automatic backups (default 1h; 30m, 6h, 1d...)
+  CAIRN_BACKUP_GIT    Git repository for readable JSONL history, committed at each backup";
 
 fn flag(args: &[String], name: &str) -> Option<usize> {
     args.iter()
@@ -95,6 +103,7 @@ fn run() -> db::Result<ExitCode> {
                 let store = hooks::open_store(hint)?;
                 let path = db::resolve_db_path(hint);
                 cairn::log(format_args!("serving {}", path.display()));
+                cairn::backup::spawn_automatic(path.clone(), store.root.clone());
                 let notify = embed::spawn_worker(path, store.root.clone(), handle.clone());
                 Ok(store.with_embedder(handle.clone()).with_notify(notify))
             };
@@ -168,6 +177,7 @@ fn run() -> db::Result<ExitCode> {
             let store = hooks::open_store(None)?;
             let db_path = db::resolve_db_path(None);
             let handle = EmbedHandle::load_in_background();
+            cairn::backup::spawn_automatic(db_path.clone(), store.root.clone());
             let notify = embed::spawn_worker(db_path.clone(), store.root.clone(), handle.clone());
             let store = store.with_embedder(handle).with_notify(notify);
             let listener = cairn::ui::bind(flag(rest, "--port").map(|p| p as u16).unwrap_or(7878))?;
@@ -212,10 +222,92 @@ fn run() -> db::Result<ExitCode> {
             }
         }
         "pr" => return pr_command(rest),
+        "backup" => return backup_command(rest),
+        "export" => {
+            let store = hooks::open_store(None)?;
+            let n = match flag_str(rest, "--out") {
+                Some(path) => {
+                    let mut f = std::io::BufWriter::new(std::fs::File::create(&path)?);
+                    let n = cairn::backup::export(&store.conn, &mut f)?;
+                    std::io::Write::flush(&mut f)?;
+                    n
+                }
+                None => cairn::backup::export(&store.conn, &mut std::io::stdout().lock())?,
+            };
+            eprintln!("exported {n} rows");
+        }
         "version" | "--version" | "-V" => println!("cairn {}", env!("CARGO_PKG_VERSION")),
         "help" | "--help" | "-h" => println!("{USAGE}"),
         other => {
             eprintln!("unknown command `{other}`\n\n{USAGE}");
+            return Ok(ExitCode::from(2));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn flag_str(rest: &[String], name: &str) -> Option<String> {
+    rest.iter()
+        .position(|a| a == name)
+        .and_then(|i| rest.get(i + 1))
+        .cloned()
+}
+
+fn backup_command(rest: &[String]) -> db::Result<ExitCode> {
+    use cairn::backup::{self, Outcome, Settings};
+    let mut store = hooks::open_store(None)?;
+    let db_path = db::resolve_db_path(None);
+    let settings = Settings::from_env();
+    let dir = backup::folder(&settings, &db_path, &store.root);
+    match rest.first().map(String::as_str) {
+        None | Some("now") => {
+            match backup::run(&store.conn, &db_path, &store.root, &settings, true)? {
+                Outcome::Saved(p) => println!("saved {}", p.display()),
+                other => println!("{other:?}"),
+            }
+        }
+        Some("list") => {
+            let all = backup::list(&dir);
+            if all.is_empty() {
+                println!("no backups yet in {}", dir.display());
+            }
+            let now = cairn::util::now();
+            for (p, t, size) in all {
+                let age = (now - t).max(0);
+                let ago = match age {
+                    a if a < 3600 => format!("{} min ago", a / 60),
+                    a if a < 86400 => format!("{} h ago", a / 3600),
+                    a => format!("{} days ago", a / 86400),
+                };
+                println!("{}  {:>8} KB  {ago}", p.display(), size.div_ceil(1024));
+            }
+        }
+        Some("restore") => {
+            let Some(which) = rest.get(1) else {
+                eprintln!("usage: cairn backup restore <FILE|latest>");
+                return Ok(ExitCode::from(2));
+            };
+            let from = if which == "latest" {
+                match backup::list(&dir).into_iter().next() {
+                    Some((p, _, _)) => p,
+                    None => {
+                        eprintln!("cairn: no backups in {}", dir.display());
+                        return Ok(ExitCode::FAILURE);
+                    }
+                }
+            } else {
+                std::path::PathBuf::from(which)
+            };
+            let before = backup::restore(&mut store.conn, &db_path, &store.root, &settings, &from)?;
+            println!("restored {}", from.display());
+            println!(
+                "the graph as it was before is saved as {}",
+                before.display()
+            );
+            println!("restart running agent sessions (and cairn ui) so they reload it");
+        }
+        Some(other) => {
+            eprintln!("unknown `cairn backup {other}`: use list or restore");
             return Ok(ExitCode::from(2));
         }
     }

@@ -208,6 +208,33 @@ cairn pr record <url|number>   # track a PR the hook didn't see (opened in the b
 cairn pr sync                  # re-check every open PR now
 ```
 
+## Backups
+
+Graphs back themselves up. While an agent session or `cairn ui` is running, cairn checks every five minutes. Once an hour has passed since the last snapshot, it takes a new one, but only if memory actually changed. No daemon is needed: every write goes through a cairn process, so nothing can change while none is running.
+
+- **Consistent copies.** Snapshots use SQLite's `VACUUM INTO`, which is safe while agents are writing, includes the write-ahead log and compacts the file. Copying a live WAL database with `cp` is not safe.
+- **Exact change detection.** Triggers bump a write counter whenever an entity, alias, fact or relation changes, from whichever process. Recalls and background embedding don't count, so an idle hour costs nothing.
+- **Retention.** The newest 24 snapshots are kept, plus the newest of each of the last 7 days and of each of the last 4 weeks. They live in `~/.local/share/cairn/backups/<project>-<id>/`, as plain SQLite files you can open directly.
+- **Restore.** `cairn backup restore latest` (or a file) copies a snapshot into the live graph in place, after saving the current state as one more snapshot, so a restore can be undone. Restart running sessions afterwards so they reload it.
+
+For history you can read, diff and push off the machine, point `CAIRN_BACKUP_GIT` at a folder. Each backup then writes the graph as JSON lines (`<project>-<id>.jsonl`: entities, facts and relations by id, superseded rows included, embeddings and access counts left out) and commits it when it changed. The repository is created if needed, and pushed when it has a remote, for example a private GitHub repository. `git log -p` then shows exactly what agents learned, and when.
+
+```bash
+cairn backup                     # snapshot now
+cairn backup list                # newest first
+cairn backup restore latest      # or a path from the list
+cairn export --out graph.jsonl   # the JSONL export on its own
+```
+
+| Setting | Default | |
+|---|---|---|
+| `CAIRN_BACKUP` | on | `off` disables automatic backups (the commands still work) |
+| `CAIRN_BACKUP_DIR` | `~/.local/share/cairn/backups` | point it at a synced folder (iCloud, Dropbox, a NAS) for off-machine copies |
+| `CAIRN_BACKUP_EVERY` | `1h` | minimum time between automatic snapshots: `30m`, `6h`, `1d` |
+| `CAIRN_BACKUP_GIT` | unset | git repository for the JSONL history |
+
+Under Codex, put these in `~/.config/cairn/env` (see [Settings under Codex](#settings-under-codex)).
+
 ## Design notes
 
 - **One rowid space.** Every searchable row is an entity description (`2 × nodes.rowid`) or a fact (`2 × observations.id + 1`). A single function, `index::index_row`, sets or clears a row's text and updates the keyword index, the trigram index, the vocabulary and the embedding queue together, so they can't drift. Deletes are O(log n) everywhere.
@@ -222,6 +249,7 @@ cairn pr sync                  # re-check every open PR now
 cairn serve
 cairn recall [query] [--mode M] [--type T] [--namespace NS] [--source P] [--related-to ID] [--since 7d] [--case-sensitive]
 cairn ui [--port N] [--open]
+cairn backup [list | restore <FILE|latest>] | export [--out FILE]
 cairn pr list [--all] | pr record <url|number|branch> [-R owner/repo] | pr sync
 cairn reindex | brief [--budget N] | stats | refresh | path | hook <session-start|stop|post-tool-use>
 ```

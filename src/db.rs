@@ -5,7 +5,39 @@ use std::path::{Path, PathBuf};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
+
+/// v3: a write counter, bumped by triggers on every change to what memory says
+/// (entities, aliases, facts, relations), whichever process makes it. Reads (access
+/// counts) and derived data (embeddings, indexes) don't count. Backups compare it to
+/// skip snapshots when nothing changed.
+const SCHEMA_V3: &str = r#"
+INSERT OR IGNORE INTO meta(key, value) VALUES ('write_seq', '0');
+CREATE TRIGGER IF NOT EXISTS seq_nodes_ins AFTER INSERT ON nodes BEGIN
+  UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'write_seq'; END;
+CREATE TRIGGER IF NOT EXISTS seq_nodes_del AFTER DELETE ON nodes BEGIN
+  UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'write_seq'; END;
+CREATE TRIGGER IF NOT EXISTS seq_nodes_upd AFTER UPDATE OF id, name, type, summary, pinned ON nodes BEGIN
+  UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'write_seq'; END;
+CREATE TRIGGER IF NOT EXISTS seq_aliases_ins AFTER INSERT ON aliases BEGIN
+  UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'write_seq'; END;
+CREATE TRIGGER IF NOT EXISTS seq_aliases_del AFTER DELETE ON aliases BEGIN
+  UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'write_seq'; END;
+CREATE TRIGGER IF NOT EXISTS seq_aliases_upd AFTER UPDATE ON aliases BEGIN
+  UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'write_seq'; END;
+CREATE TRIGGER IF NOT EXISTS seq_edges_ins AFTER INSERT ON edges BEGIN
+  UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'write_seq'; END;
+CREATE TRIGGER IF NOT EXISTS seq_edges_del AFTER DELETE ON edges BEGIN
+  UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'write_seq'; END;
+CREATE TRIGGER IF NOT EXISTS seq_edges_upd AFTER UPDATE ON edges BEGIN
+  UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'write_seq'; END;
+CREATE TRIGGER IF NOT EXISTS seq_obs_ins AFTER INSERT ON observations BEGIN
+  UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'write_seq'; END;
+CREATE TRIGGER IF NOT EXISTS seq_obs_del AFTER DELETE ON observations BEGIN
+  UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'write_seq'; END;
+CREATE TRIGGER IF NOT EXISTS seq_obs_upd AFTER UPDATE ON observations BEGIN
+  UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'write_seq'; END;
+"#;
 
 /// v2: exact substring search (trigram), typo correction (vocabulary), embeddings.
 /// All keyed by the FTS rowid scheme: entity rows `2 * nodes.rowid`, fact rows `2 * observations.id + 1`.
@@ -150,6 +182,7 @@ fn configure(conn: &Connection) -> Result<()> {
         if version < SCHEMA_VERSION {
             conn.execute_batch(SCHEMA)?;
             conn.execute_batch(SCHEMA_V2)?;
+            conn.execute_batch(SCHEMA_V3)?;
             if version == 1 {
                 // Existing graph: build the new indexes from what's already in `fts`.
                 crate::index::backfill(conn)?;
@@ -274,11 +307,18 @@ pub fn explicit_location() -> bool {
         || env_path("CLAUDE_PROJECT_DIR").is_some()
 }
 
-fn global_db() -> PathBuf {
+/// Where cairn keeps machine-wide files: `$XDG_DATA_HOME/cairn`, default
+/// `~/.local/share/cairn`.
+pub fn data_dir() -> PathBuf {
     let base = env_path("XDG_DATA_HOME")
         .or_else(|| env_path("HOME").map(|h| h.join(".local").join("share")))
         .unwrap_or_else(std::env::temp_dir);
-    base.join("cairn").join("global.db")
+    base.join("cairn")
+}
+
+/// The shared graph used when no project can be identified.
+pub fn global_db() -> PathBuf {
+    data_dir().join("global.db")
 }
 
 fn env_path(key: &str) -> Option<PathBuf> {
