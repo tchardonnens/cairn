@@ -98,7 +98,7 @@ function readTheme() {
   const v = (n) => cs.getPropertyValue(n).trim();
   T = {
     mist: v('--mist'), paper: v('--paper'), ink: v('--granite'), slate: v('--slate'),
-    contour: v('--contour'), edge: v('--edge'), trail: v('--trail'), lichen: v('--lichen'),
+    edge: v('--edge'), trail: v('--trail'), lichen: v('--lichen'),
     font: v('--font'), palette: darkScheme.matches ? PALETTE.dark : PALETTE.light,
   };
   typeColor.cache = new Map();
@@ -440,148 +440,10 @@ function shade(a, b, t) {
 
 const PIN = new Path2D('M12 2a7 7 0 0 0-7 7c0 5.2 7 13 7 13s7-7.8 7-13a7 7 0 0 0-7-7z');
 
-// ------------------------------------------------------------------ terrain
-
-/*
- * The background terrain flows around the diagram, which sits in a clear bubble.
- *
- * The bubble is the convex outline of everything drawn (each entity's badge, its label,
- * relation names) grown by a margin, so its edge is smooth and rounded. Contours are
- * level lines of ψ = h·f: h is a smooth height field anchored to the map (it pans with
- * it and rescales gently with zoom), and f is 0 inside the bubble and rises outside it
- * like the stream function of flow around a cylinder, 1 − (S / (S + d))², d being the
- * distance from the bubble. Lines therefore bend around the bubble the way water flows
- * around a stone, and since no contour level is 0, none can enter it.
- *
- * Even and odd levels go to two canvases that CSS fades in and out of phase.
- */
-const CELL = 9;          // grid spacing, px
-const STEP = 0.32;       // height between contour levels; levels sit at (j + ½)·STEP
-const BUBBLE_MARGIN = 26; // clear space between the diagram and the bubble's edge, px
-const FLOW_SCALE = 110;   // how far out the bend of the lines reaches, px
-let terrain = null;       // { cols, rows, h }
-let layerSize = '';
-let contourMs = 0;
-let lastLabelBoxes = [];
-let bubble = null;        // convex polygon (screen px, counter-clockwise) or null
-
-function height(wx, wy) {
-  const q = Math.sqrt(V.k) / 260;
-  const X = wx * q, Y = wy * q;
-  return Math.sin(X * 1.25 + Math.cos(Y * 0.8)) + Math.cos(Y * 1.05 + Math.sin(X * 0.9) * 1.3) + 0.45 * Math.sin((X - Y) * 1.9);
-}
-
-/** Convex hull (Andrew's monotone chain), counter-clockwise in screen coordinates. */
-function convexHull(points) {
-  const pts = points.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-  if (pts.length < 3) return pts;
-  const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
-  const lower = [], upper = [];
-  for (const p of pts) { while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop(); lower.push(p); }
-  for (let i = pts.length - 1; i >= 0; i--) { const p = pts[i]; while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop(); upper.push(p); }
-  return lower.slice(0, -1).concat(upper.slice(0, -1));
-}
-
-/** The diagram's footprint: points around every badge, every label box corner. */
-function diagramHull(labelBoxes) {
-  const pts = [];
-  for (const n of G.nodes) {
-    if (!visible(n)) continue;
-    const [sx, sy] = toScreen(n.x, n.y), r = n.r * V.k + 4;
-    // An octagon circumscribing the badge (so the hull never cuts into it).
-    const rr = r / Math.cos(Math.PI / 8);
-    for (let i = 0; i < 8; i++) { const a = (i / 8) * Math.PI * 2; pts.push([sx + Math.cos(a) * rr, sy + Math.sin(a) * rr]); }
-  }
-  for (const [x0, y0, x1, y1] of labelBoxes) pts.push([x0, y0], [x1, y0], [x1, y1], [x0, y1]);
-  return pts.length ? convexHull(pts) : null;
-}
-
-/** Signed distance to the bubble: < 0 inside, measured from the hull grown by the margin. */
-function bubbleDistance(px, py, hull) {
-  if (!hull) return Infinity;
-  const n = hull.length;
-  if (n === 1) return Math.hypot(px - hull[0][0], py - hull[0][1]) - BUBBLE_MARGIN;
-  let inside = n >= 3, best = Infinity;
-  for (let i = 0; i < n; i++) {
-    const a = hull[i], b = hull[i + 1 === n ? 0 : i + 1];
-    const ax = a[0], ay = a[1], dx = b[0] - ax, dy = b[1] - ay, qx = px - ax, qy = py - ay;
-    if (dx * qy - dy * qx < 0) inside = false; // right of a counter-clockwise edge: outside
-    const len2 = dx * dx + dy * dy;
-    let t = len2 ? (qx * dx + qy * dy) / len2 : 0;
-    t = t < 0 ? 0 : t > 1 ? 1 : t;
-    const ex = qx - t * dx, ey = qy - t * dy, d2 = ex * ex + ey * ey;
-    if (d2 < best) best = d2;
-  }
-  best = Math.sqrt(best); // one square root per point
-  return (inside ? -best : best) - BUBBLE_MARGIN;
-}
-
-function drawContours(hull) {
-  const t0 = performance.now();
-  bubble = hull;
-  const layers = [$('#contourA'), $('#contourB')];
-  const size = `${V.w}x${V.h}@${V.dpr}`;
-  if (size !== layerSize) {
-    for (const cv of layers) { cv.width = Math.max(1, Math.round(V.w * V.dpr)); cv.height = Math.max(1, Math.round(V.h * V.dpr)); }
-    layerSize = size;
-  }
-  const cols = Math.ceil(V.w / CELL) + 2, rows = Math.ceil(V.h / CELL) + 2;
-  if (!terrain || terrain.cols !== cols || terrain.rows !== rows) terrain = { cols, rows, h: new Float32Array(cols * rows) };
-  const { h } = terrain;
-  for (let y = 0; y < rows; y++) {
-    const py = y * CELL, wy = (py - V.h / 2) / V.k + V.y;
-    for (let x = 0; x < cols; x++) {
-      const px = x * CELL, d = bubbleDistance(px, py, hull);
-      if (d <= 0) { h[y * cols + x] = 0; continue; }
-      const k = FLOW_SCALE / (FLOW_SCALE + d);
-      h[y * cols + x] = height((px - V.w / 2) / V.k + V.x, wy) * (1 - k * k);
-    }
-  }
-
-  const ctxs = layers.map((cv) => {
-    const c = cv.getContext('2d');
-    c.setTransform(V.dpr, 0, 0, V.dpr, 0, 0);
-    c.clearRect(0, 0, V.w, V.h);
-    c.strokeStyle = T.contour;
-    c.lineWidth = 1;
-    c.beginPath();
-    return c;
-  });
-  const EDGES = [[], [[3, 2]], [[2, 1]], [[3, 1]], [[0, 1]], [[3, 0], [2, 1]], [[0, 2]], [[3, 0]], [[3, 0]], [[0, 2]], [[3, 2], [0, 1]], [[0, 1]], [[3, 1]], [[2, 1]], [[3, 2]], []];
-  for (let y = 0; y < rows - 1; y++) {
-    for (let x = 0; x < cols - 1; x++) {
-      const tl = h[y * cols + x], tr = h[y * cols + x + 1], br = h[(y + 1) * cols + x + 1], bl = h[(y + 1) * cols + x];
-      const lo = Math.min(tl, tr, br, bl), hi = Math.max(tl, tr, br, bl);
-      for (let j = Math.ceil(lo / STEP - 0.5); (j + 0.5) * STEP <= hi; j++) { // only the levels this cell spans
-        const lv = (j + 0.5) * STEP;
-        const idx = (tl > lv ? 8 : 0) | (tr > lv ? 4 : 0) | (br > lv ? 2 : 0) | (bl > lv ? 1 : 0);
-        if (idx === 0 || idx === 15) continue;
-        const c = ctxs[((j % 2) + 2) % 2];
-        const lerp = (a, b) => (lv - a) / (b - a);
-        for (const [ea, eb] of EDGES[idx]) {
-          const p = edgePoint(ea, x, y, tl, tr, br, bl, lerp), q = edgePoint(eb, x, y, tl, tr, br, bl, lerp);
-          c.moveTo(p[0], p[1]); c.lineTo(q[0], q[1]);
-        }
-      }
-    }
-  }
-  for (const c of ctxs) c.stroke();
-  contourMs = performance.now() - t0;
-}
-
-function edgePoint(e, x, y, tl, tr, br, bl, lerp) {
-  switch (e) {
-    case 0: return [(x + lerp(tl, tr)) * CELL, y * CELL];
-    case 1: return [(x + 1) * CELL, (y + lerp(tr, br)) * CELL];
-    case 2: return [(x + lerp(bl, br)) * CELL, (y + 1) * CELL];
-    default: return [x * CELL, (y + lerp(tl, bl)) * CELL];
-  }
-}
-
 function draw() {
   const c = ctx;
   c.setTransform(V.dpr, 0, 0, V.dpr, 0, 0);
-  c.clearRect(0, 0, V.w, V.h); // transparent: the terrain layers show through
+  c.clearRect(0, 0, V.w, V.h);
 
   const sel = UI.sel && G.byId.has(UI.sel) ? UI.sel : null;
   const near = sel ? G.adj.get(sel) : null;
@@ -658,9 +520,7 @@ function draw() {
   c.restore();
   c.globalAlpha = 1;
 
-  const labelBoxes = drawLabels(sel, near, faded);
-  lastLabelBoxes = labelBoxes;
-  drawContours(diagramHull(labelBoxes));
+  drawLabels(sel, near, faded);
 }
 
 function drawLabels(sel, near, faded) {
@@ -710,12 +570,9 @@ function drawLabels(sel, near, faded) {
       c.globalAlpha = 1;
       c.strokeStyle = T.mist; c.lineWidth = 4; c.strokeText(text, mx, my);
       c.fillStyle = e.stale ? T.lichen : T.trail; c.fillText(text, mx, my);
-      const w = c.measureText(text).width;
-      boxes.push([mx - w / 2 - 3, my - 8, mx + w / 2 + 3, my + 8]);
     }
   }
   c.globalAlpha = 1;
-  return boxes;
 }
 
 function frame(now) {
