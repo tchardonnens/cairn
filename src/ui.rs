@@ -300,7 +300,8 @@ pub fn handle(store: &mut Store, st: &mut UiState, req: &Request) -> Response {
         ("GET", "/api/graph") => graph(store, &req.query),
         ("GET", "/api/node") => node(store, req.query.get("id").map(String::as_str).unwrap_or("")),
         ("GET", "/api/search") => search_api(store, &req.query),
-        ("GET", "/api/overview") => overview(store),
+        ("GET", "/api/overview") => overview(store, &req.query),
+        ("GET", "/api/projects") => projects(store),
         ("POST", p) if p.starts_with("/api/tool/") => {
             return tool(store, st, req, &p["/api/tool/".len()..]);
         }
@@ -461,6 +462,156 @@ fn neighborhood(store: &Store, start: &str, depth: usize, cap: usize) -> Result<
     Ok(order)
 }
 
+// ---------------------------------------------------------------- projects
+
+/// Entity types that stand for a project; their neighborhoods are what the page's
+/// project picker narrows the map to.
+const PROJECT_TYPES: &[&str] = &["project", "repo", "repository"];
+
+/// `project=` value meaning "entities no project reaches".
+const NO_PROJECT: &str = "-";
+
+/// Which project(s) each entity belongs to: the nearest project entity, counting hops
+/// along current relations in either direction. A breadth-first search from all
+/// projects at once, so every entity is settled exactly once, at its shortest distance
+/// (cycles can't loop it). An entity equally close to several projects, like a person
+/// working on two, belongs to each of them; a project entity belongs only to itself.
+struct Territories {
+    /// `(id, name, type)` of each project entity, by name.
+    projects: Vec<(String, String, String)>,
+    /// Entity id -> (distance, indexes into `projects`).
+    owners: HashMap<String, (u32, Vec<usize>)>,
+}
+
+impl Territories {
+    fn compute(store: &Store) -> Result<Self> {
+        let marks = PROJECT_TYPES
+            .iter()
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut stmt = store.conn.prepare_cached(&format!(
+            "SELECT id, name, type FROM nodes WHERE lower(type) IN ({marks}) ORDER BY lower(name), id"
+        ))?;
+        let projects: Vec<(String, String, String)> = stmt
+            .query_map(rusqlite::params_from_iter(PROJECT_TYPES), |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        let mut owners: HashMap<String, (u32, Vec<usize>)> = HashMap::new();
+        if projects.is_empty() {
+            return Ok(Self { projects, owners });
+        }
+        let mut adj: HashMap<String, Vec<String>> = HashMap::new();
+        let mut stmt = store
+            .conn
+            .prepare_cached("SELECT src, dst FROM edges WHERE valid_to IS NULL")?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (a, b) = row?;
+            adj.entry(a.clone()).or_default().push(b.clone());
+            adj.entry(b).or_default().push(a);
+        }
+        let mut frontier = Vec::new();
+        for (i, (id, _, _)) in projects.iter().enumerate() {
+            owners.insert(id.clone(), (0, vec![i]));
+            frontier.push(id.clone());
+        }
+        let mut dist = 0;
+        while !frontier.is_empty() {
+            let mut next = Vec::new();
+            for u in &frontier {
+                let mine = owners[u].1.clone();
+                for v in adj.get(u).map(Vec::as_slice).unwrap_or(&[]) {
+                    match owners.get_mut(v) {
+                        None => {
+                            owners.insert(v.clone(), (dist + 1, mine.clone()));
+                            next.push(v.clone());
+                        }
+                        // Reached at the same distance from another project: shared.
+                        Some((d, o)) if *d == dist + 1 => {
+                            for p in &mine {
+                                if !o.contains(p) {
+                                    o.push(*p);
+                                }
+                            }
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            frontier = next;
+            dist += 1;
+        }
+        Ok(Self { projects, owners })
+    }
+
+    /// Entities in scope for a `project=` value, nearest first, or `None` if unknown.
+    fn scope(&self, store: &Store, project: &str) -> Result<Option<Vec<String>>> {
+        if project == NO_PROJECT {
+            let all: Vec<String> = store
+                .conn
+                .prepare_cached(
+                    "SELECT id FROM nodes ORDER BY pinned DESC, access_count DESC, updated_at DESC",
+                )?
+                .query_map([], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            return Ok(Some(
+                all.into_iter()
+                    .filter(|id| !self.owners.contains_key(id))
+                    .collect(),
+            ));
+        }
+        let Some(idx) = self.projects.iter().position(|(id, _, _)| id == project) else {
+            return Ok(None);
+        };
+        let mut ids: Vec<(&String, u32)> = self
+            .owners
+            .iter()
+            .filter(|(_, (_, o))| o.contains(&idx))
+            .map(|(id, (d, _))| (id, *d))
+            .collect();
+        ids.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+        Ok(Some(ids.into_iter().map(|(id, _)| id.clone()).collect()))
+    }
+}
+
+/// Project entities the page can narrow the map to, with how many entities each has.
+fn projects(store: &Store) -> Result<Value> {
+    let t = Territories::compute(store)?;
+    let mut counts = vec![0usize; t.projects.len()];
+    for (_, o) in t.owners.values() {
+        for p in o {
+            counts[*p] += 1;
+        }
+    }
+    let total: i64 = store
+        .conn
+        .query_row("SELECT count(*) FROM nodes", [], |r| r.get(0))?;
+    let list: Vec<Value> = t
+        .projects
+        .iter()
+        .zip(counts)
+        .map(|((id, name, ty), n)| json!({"id": id, "name": name, "type": ty, "entities": n}))
+        .collect();
+    let unassigned = if t.projects.is_empty() {
+        0
+    } else {
+        total as usize - t.owners.len()
+    };
+    Ok(json!({"projects": list, "unassigned": unassigned, "none": NO_PROJECT}))
+}
+
+/// The `project=` scope of a request, as a set, if one was asked for.
+fn project_scope(store: &Store, q: &HashMap<String, String>) -> Result<Option<Vec<String>>> {
+    match q.get("project").map(|p| p.trim()).filter(|p| !p.is_empty()) {
+        None => Ok(None),
+        Some(p) => Territories::compute(store)?
+            .scope(store, p)?
+            .map(Some)
+            .ok_or_else(|| format!("unknown project `{p}`").into()),
+    }
+}
+
 fn graph(store: &Store, q: &HashMap<String, String>) -> Result<Value> {
     let limit = q
         .get("limit")
@@ -468,6 +619,7 @@ fn graph(store: &Store, q: &HashMap<String, String>) -> Result<Value> {
         .unwrap_or(DEFAULT_GRAPH_LIMIT)
         .clamp(1, 2000);
     let filter = filter_from_query(q);
+    let mut scope_total = None;
     let mut ids: Vec<String> = if let Some(focus) = q.get("focus").filter(|f| !f.is_empty()) {
         let id = store
             .resolve(focus)?
@@ -478,6 +630,10 @@ fn graph(store: &Store, q: &HashMap<String, String>) -> Result<Value> {
             .unwrap_or(2)
             .min(3);
         neighborhood(store, &id, depth, limit)?
+    } else if let Some(mut scope) = project_scope(store, q)? {
+        scope_total = Some(scope.len() as i64);
+        scope.truncate(limit);
+        scope
     } else if !filter.is_empty() {
         search::list(store, &filter, limit)?.0
     } else {
@@ -527,9 +683,12 @@ fn graph(store: &Store, q: &HashMap<String, String>) -> Result<Value> {
             }
         }
     }
-    let total: i64 = store
-        .conn
-        .query_row("SELECT count(*) FROM nodes", [], |r| r.get(0))?;
+    let total: i64 = match scope_total {
+        Some(n) => n,
+        None => store
+            .conn
+            .query_row("SELECT count(*) FROM nodes", [], |r| r.get(0))?,
+    };
     Ok(json!({"nodes": nodes, "edges": edges, "total": total}))
 }
 
@@ -657,25 +816,31 @@ fn search_api(store: &Store, q: &HashMap<String, String>) -> Result<Value> {
     Ok(json!({"results": results, "notes": hits.notes, "suggestions": hits.suggestions}))
 }
 
-fn overview(store: &Store) -> Result<Value> {
+fn overview(store: &Store, q: &HashMap<String, String>) -> Result<Value> {
     let conn = &store.conn;
+    let scope: Option<HashSet<String>> = project_scope(store, q)?.map(|v| v.into_iter().collect());
+    let in_scope = |id: &str| scope.as_ref().is_none_or(|s| s.contains(id));
     let stale: Vec<Value> = conn
         .prepare_cached(
             "SELECT o.id, o.node_id, n.name, o.text, o.source FROM observations o INDEXED BY obs_stale
              JOIN nodes n ON n.id = o.node_id WHERE o.valid_to IS NULL AND o.stale = 1
-             ORDER BY o.created_at DESC LIMIT 20",
+             ORDER BY o.created_at DESC LIMIT 2000",
         )?
         .query_map([], |r| {
             Ok(json!({"id": r.get::<_, i64>(0)?, "entity": r.get::<_, String>(1)?, "name": r.get::<_, String>(2)?,
                       "text": r.get::<_, String>(3)?, "source": r.get::<_, Option<String>>(4)?}))
         })?
+        .filter(|v| v.as_ref().map_or(true, |v| in_scope(v["entity"].as_str().unwrap_or(""))))
+        .take(20)
         .collect::<std::result::Result<_, _>>()?;
     let recent: Vec<Value> = conn
-        .prepare_cached("SELECT id, name, type, updated_at FROM nodes ORDER BY updated_at DESC LIMIT 12")?
+        .prepare_cached("SELECT id, name, type, updated_at FROM nodes ORDER BY updated_at DESC")?
         .query_map([], |r| {
             Ok(json!({"id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "type": r.get::<_, String>(2)?,
                       "updated_at": r.get::<_, i64>(3)?}))
         })?
+        .filter(|v| v.as_ref().map_or(true, |v| in_scope(v["id"].as_str().unwrap_or(""))))
+        .take(12)
         .collect::<std::result::Result<_, _>>()?;
     Ok(json!({"stale": stale, "recent": recent}))
 }

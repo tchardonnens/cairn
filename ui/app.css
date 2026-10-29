@@ -180,6 +180,16 @@ code, .id { font-family: var(--mono); font-size: 0.8125em; }
   border-left: 1px solid var(--contour);
 }
 
+.project-pick { display: flex; align-items: center; gap: 10px; margin: -6px 0 18px; padding-bottom: 14px; border-bottom: 1px solid var(--contour); }
+.project-pick label { color: var(--slate); font-size: var(--step--1); flex: none; }
+.project-pick select {
+  flex: 1; min-width: 0;
+  border: 1px solid var(--contour); background: var(--mist); border-radius: 8px;
+  padding: 6px 10px; font-weight: 600; cursor: pointer;
+}
+.project-pick select:hover { border-color: var(--slate); }
+.project-pick select:focus-visible { outline: 2px solid var(--trail); outline-offset: 1px; }
+
 .panel h2 { font-size: var(--step-3); line-height: 1.15; font-weight: 600; margin: 0 0 6px; overflow-wrap: anywhere; }
 .panel h3 { font-size: var(--step-1); font-weight: 600; margin: 28px 0 8px; display: flex; align-items: baseline; gap: 8px; }
 .panel h3 .n { color: var(--slate); font-weight: 400; font-size: var(--step-0); }

@@ -285,3 +285,84 @@ fn api_round_trip() {
     assert_eq!(f.status, 200);
     assert_eq!(http(p, "GET", "/api/node?id=svc:auth", &[], "").status, 422);
 }
+
+#[test]
+fn narrows_the_map_to_a_project() {
+    let ui = start();
+    let p = ui.port;
+    let tok = token(p);
+    let body = json!({
+        "entities": [
+            {"id": "project:a", "name": "Alpha", "type": "project"},
+            {"id": "project:b", "name": "Beta", "type": "project"}
+        ],
+        "relations": [
+            {"from": "svc:a1", "rel": "part_of", "to": "project:a"},
+            {"from": "mod:a2", "rel": "part_of", "to": "svc:a1"},
+            // a cycle inside A must not loop the walk
+            {"from": "svc:a1", "rel": "calls", "to": "mod:a2"},
+            {"from": "svc:b1", "rel": "part_of", "to": "project:b"},
+            // a person on both projects belongs to both...
+            {"from": "person:ina", "rel": "works_on", "to": "project:a"},
+            {"from": "person:ina", "rel": "works_on", "to": "project:b"},
+            // ...but what B owns stays in B even though Ina links to it
+            {"from": "person:ina", "rel": "owns", "to": "svc:b1"},
+            {"from": "concept:lonely", "rel": "relates_to", "to": "concept:other"}
+        ]
+    })
+    .to_string();
+    let r = http(
+        p,
+        "POST",
+        "/api/tool/remember",
+        &[
+            ("Content-Type", "application/json"),
+            ("X-Cairn-Token", &tok),
+        ],
+        &body,
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    let list = http(p, "GET", "/api/projects", &[], "").json();
+    assert_eq!(list["projects"][0]["name"], "Alpha");
+    assert_eq!(list["projects"][0]["entities"], 4, "{list}");
+    assert_eq!(list["projects"][1]["entities"], 3, "{list}");
+    assert_eq!(list["unassigned"], 2);
+
+    let ids = |project: &str| -> Vec<String> {
+        let g = http(p, "GET", &format!("/api/graph?project={project}"), &[], "").json();
+        let mut v: Vec<String> = g["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["id"].as_str().unwrap().to_string())
+            .collect();
+        v.sort();
+        assert_eq!(g["total"], v.len(), "{g}");
+        v
+    };
+    assert_eq!(
+        ids("project:a"),
+        ["mod:a2", "person:ina", "project:a", "svc:a1"]
+    );
+    assert_eq!(ids("project:b"), ["person:ina", "project:b", "svc:b1"]);
+    assert_eq!(ids("-"), ["concept:lonely", "concept:other"]);
+    assert_eq!(
+        http(p, "GET", "/api/graph?project=project:nope", &[], "").status,
+        422
+    );
+
+    let ov = http(p, "GET", "/api/overview?project=project:b", &[], "").json();
+    let recent: Vec<&str> = ov["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert!(
+        recent
+            .iter()
+            .all(|id| ["person:ina", "project:b", "svc:b1"].contains(id)),
+        "{recent:?}"
+    );
+}
