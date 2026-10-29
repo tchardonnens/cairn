@@ -403,15 +403,27 @@ fn survives_a_closed_stderr() {
     };
     c.request("initialize", json!({"protocolVersion": "2025-06-18"}));
     c.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})); // opens the store, logs
-    std::thread::sleep(std::time::Duration::from_millis(300)); // let the failing model load log too
     let (out, err) = c.call(
         "remember",
         json!({"observations": [{"entity": "x", "text": "still here"}]}),
     );
     assert!(!err, "{out}");
-    let (out, _) = c.call("recall", json!({"query": "still here", "mode": "semantic"}));
-    assert!(
-        out.contains("unavailable") && out.contains("still here"),
-        "semantic reports why and falls back: {out}"
-    );
+    // Wait until the failing model load has been reported: by then it has written to the
+    // closed stderr, which is exactly what used to kill the process.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let (out, _) = c.call("recall", json!({"query": "still here", "mode": "semantic"}));
+        assert!(
+            out.contains("still here"),
+            "falls back to keyword search: {out}"
+        );
+        if out.contains("unavailable") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "model failure never reported: {out}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }

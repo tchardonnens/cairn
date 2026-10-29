@@ -101,7 +101,7 @@ cairn ui --open     # and open the browser
 A local page that draws the graph as a map. Each entity is a badge sized by how connected it is, with an icon for its type. Types are free-form, so icons are matched by keyword: `db`, `postgres` and `datastore` all get the database icon, and `microservice` gets the service icon. The set covers services, databases, tables, endpoints, modules, packages, files, code, people, teams, decisions, conventions, concepts, queues, external providers, config, jobs, tests, warnings, docs, repos, secrets, security, metrics and UI; anything else gets a neutral icon. A lichen dot marks entities holding stale facts, and a pin marks pinned ones.
 
 - **Browse:** drag, zoom, click a stone to read it, double-click to explore its neighbourhood. The type legend doubles as a filter.
-- **Search:** the same hybrid search agents use, with the All, Exact, Words and Meaning modes. Matches stay lit on the map, and typos are corrected visibly.
+- **Search:** one box, running the same hybrid search agents use. Each result, and each fact that matched, is labelled with how it was found: by name or id, as exact text, by shared words (typos forgiven), or by similar meaning. Matches stay lit on the map.
 - **Fix memory:** edit, delete or confirm facts (edits keep the earlier wording as history), add facts with sources, connect or disconnect entities, rename, pin, or forget. Every edit goes through the same code path as the agents' tools.
 - **Watch it live:** changes agents make in other sessions appear within two seconds.
 

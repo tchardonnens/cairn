@@ -261,6 +261,12 @@ fn api_round_trip() {
     .json();
     assert_eq!(s["results"][0]["id"], "svc:auth");
     assert_eq!(
+        s["results"][0]["via"],
+        json!(["keyword"]),
+        "results say how they were found"
+    );
+    assert_eq!(s["results"][0]["matched"][0]["via"], json!(["keyword"]));
+    assert_eq!(
         s["results"][0]["matched"][0]["text"],
         "Refresh tokens rotate on every use"
     );

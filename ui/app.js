@@ -128,13 +128,13 @@ const UI = {
   matches: null,      // Set of ids matching the search
   search: null,       // last search response
   query: '',
-  mode: 'hybrid',
   focus: null,        // id whose neighborhood is shown, or null for the whole graph
   keep: new Set(),    // ids to keep loaded (search results, selection)
   hidden: new Set(),  // hidden types
   stats: null,
   version: null,
   editing: null,      // what form is open in the panel
+  sections: {},       // open/closed state of collapsible panel sections
 };
 
 const canvas = $('#graph');
@@ -693,11 +693,11 @@ async function runSearch(render = true) {
   if (!q) {
     UI.search = null; UI.matches = null;
   } else {
-    const p = new URLSearchParams({ q, mode: UI.mode, limit: '25' });
+    const p = new URLSearchParams({ q, limit: '25' });
     try {
       UI.search = await api('/api/search?' + p);
     } catch (e) {
-      UI.search = { results: [], notes: [], suggestions: [], error: e.message };
+      UI.search = { results: [], notes: [], error: e.message };
     }
     UI.matches = new Set(UI.search.results.map((r) => r.id));
     const missing = UI.search.results.filter((r) => !G.byId.has(r.id));
@@ -763,6 +763,22 @@ function renderPanel() {
 
 function entityButton(id, name, type) {
   return h('button', { type: 'button', class: type ? 'link with-icon' : 'link', onclick: () => select(id) }, type ? iconEl(type) : null, h('span', null, name));
+}
+
+/** A section that folds away. Its open state survives re-renders and reloads. */
+function collapsible(key, heading, ...body) {
+  const storeKey = 'cairn.open.' + key;
+  if (!(key in UI.sections)) {
+    let saved = null;
+    try { saved = localStorage.getItem(storeKey); } catch { /* storage unavailable */ }
+    UI.sections[key] = saved !== '0';
+  }
+  const el = h('details', { class: 'fold', open: UI.sections[key] }, h('summary', null, heading), ...body);
+  el.addEventListener('toggle', () => {
+    UI.sections[key] = el.open;
+    try { localStorage.setItem(storeKey, el.open ? '1' : '0'); } catch { /* storage unavailable */ }
+  });
+  return el;
 }
 
 /** A button that asks for a second click before doing something destructive. */
@@ -956,6 +972,21 @@ function entityForm(n) {
     h('button', { class: 'btn', type: 'button', onclick: () => { UI.editing = null; renderPanel(); } }, 'Cancel')));
 }
 
+/** How a result was found, in words. Every search runs all of these and merges them. */
+const VIA = {
+  id: ['Name', 'Matches its id, name or another name'],
+  exact: ['Exact text', 'Contains exactly what you typed'],
+  keyword: ['Words', 'Shares words with your search, spelling mistakes forgiven'],
+  semantic: ['Meaning', 'Similar in meaning, even with different words'],
+};
+
+function viaLabels(via, inline = false) {
+  const list = (via || []).filter((v) => VIA[v]);
+  if (!list.length) return null;
+  return h(inline ? 'span' : 'div', { class: 'via' + (inline ? ' inline' : ''), 'aria-label': 'Found by: ' + list.map((v) => VIA[v][0]).join(', ') },
+    list.map((v) => h('span', { class: 'via-tag via-' + v, title: VIA[v][1] }, VIA[v][0])));
+}
+
 function resultsView(s) {
   const out = [];
   out.push(h('h2', null, s.results.length ? plural(s.results.length, 'match', 'matches') : 'No matches'));
@@ -971,23 +1002,14 @@ function resultsView(s) {
       out.push(h('p', { class: 'note' }, 'Showing results for ', h('strong', null, fixed)));
     } else out.push(h('p', { class: 'note' }, note));
   }
-  if (s.suggestions && s.suggestions.length) {
-    out.push(h('p', null, 'Did you mean ', s.suggestions.map((sg, i) => {
-      const to = sg.split(' → ')[1] || sg;
-      return [i ? ', ' : '', h('button', { type: 'button', class: 'link', onclick: () => { $('#q').value = UI.query = to; runSearch(); } }, to)];
-    }), '?'));
-  }
-  if (!s.results.length && !(s.suggestions || []).length) {
-    out.push(h('p', { class: 'muted' }, UI.mode === 'exact'
-      ? 'Exact looks for the literal text. Try All to also match words and meaning.'
-      : 'Nothing remembered about this yet.'));
-  }
+  if (!s.results.length) out.push(h('p', { class: 'muted' }, 'Nothing remembered about this yet.'));
   const list = h('ul', { class: 'list' });
   for (const r of s.results) {
     list.append(h('li', null, h('button', { type: 'button', class: 'result', onclick: () => select(r.id) },
       h('div', { class: 'name' }, r.name),
       h('div', { class: 'line' }, iconEl(r.type), r.type, h('code', { class: 'id' }, r.id)),
-      r.matched.map((f) => h('blockquote', null, f.text)),
+      viaLabels(r.via),
+      r.matched.map((f) => h('blockquote', null, f.text, f.via && f.via.length ? viaLabels(f.via, true) : null)),
     )));
   }
   out.push(list);
@@ -1036,12 +1058,11 @@ function overviewView() {
     out.push(ul);
   }
   if (ov && ov.recent.length) {
-    out.push(h('h3', null, 'Recently changed'));
     const ul = h('ul', { class: 'list' });
     for (const r of ov.recent) {
       ul.append(h('li', { class: 'rel' }, entityButton(r.id, r.name, r.type), h('span', { class: 'verb small when' }, ago(r.updated_at))));
     }
-    out.push(ul);
+    out.push(collapsible('recent', h('h3', null, 'Recently changed', h('span', { class: 'n' }, ov.recent.length)), ul));
   }
   if (G.total > G.nodes.length && !UI.focus) {
     out.push(h('p', { class: 'muted small more' },
@@ -1071,13 +1092,6 @@ input.addEventListener('input', () => {
   }, 220);
 });
 form.addEventListener('submit', (ev) => { ev.preventDefault(); clearTimeout(debounce); UI.query = input.value; if (UI.query.trim()) runSearch(); });
-for (const b of form.querySelectorAll('.modes button')) {
-  b.addEventListener('click', () => {
-    UI.mode = b.dataset.mode;
-    for (const o of form.querySelectorAll('.modes button')) o.setAttribute('aria-checked', String(o === b));
-    if (UI.query.trim()) runSearch();
-  });
-}
 document.addEventListener('keydown', (ev) => {
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
   if (ev.key === '/' && !typing) { ev.preventDefault(); input.focus(); input.select(); }

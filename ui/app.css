@@ -86,16 +86,6 @@ code, .id { font-family: var(--mono); font-size: 0.8125em; }
 }
 .search input::placeholder { color: var(--slate); }
 
-.modes { display: flex; border: 1px solid var(--contour); border-radius: 8px; overflow: hidden; flex: none; }
-.modes button {
-  border: 0;
-  background: transparent;
-  padding: 6px 11px;
-  cursor: pointer;
-  color: var(--slate);
-}
-.modes button + button { border-left: 1px solid var(--contour); }
-.modes button[aria-checked="true"] { background: var(--granite); color: var(--paper); }
 
 .status { margin-left: auto; display: flex; align-items: center; gap: 14px; color: var(--slate); font-size: var(--step--1); flex: none; white-space: nowrap; }
 .status .check { color: var(--granite); background: var(--lichen-wash); border: 1px solid var(--lichen); border-radius: 999px; padding: 1px 10px; cursor: pointer; }
@@ -272,6 +262,23 @@ code, .id { font-family: var(--mono); font-size: 0.8125em; }
 
 .note { color: var(--slate); font-size: var(--step--1); margin: 0 0 12px; }
 
+/* How a search result was found. Text labels, so colour only reinforces them. */
+.via { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.via.inline { display: inline-flex; margin: 0 0 0 8px; vertical-align: 1px; }
+.via-tag {
+  font-size: 0.75rem;
+  line-height: 1.5;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--contour);
+  color: var(--slate);
+  background: var(--paper);
+}
+.via-tag.via-id { color: var(--granite); border-color: var(--edge); }
+.via-tag.via-exact { color: var(--granite); border-color: var(--granite); }
+.via-tag.via-keyword { color: var(--trail); border-color: color-mix(in srgb, var(--trail) 45%, transparent); }
+.via-tag.via-semantic { color: var(--trail); border-style: dashed; border-color: color-mix(in srgb, var(--trail) 45%, transparent); }
+
 form.edit { display: grid; gap: 8px; margin: 10px 0; }
 form.edit label { display: grid; gap: 3px; font-size: var(--step--1); color: var(--slate); }
 form.edit input, form.edit textarea {
@@ -286,6 +293,30 @@ form.edit textarea { min-height: 64px; resize: vertical; line-height: 1.45; }
 form.edit .row { display: flex; gap: 8px; }
 form.edit .row > * { flex: 1; }
 form.edit .buttons { display: flex; gap: 8px; }
+
+details.fold > summary { list-style: none; cursor: pointer; }
+details.fold > summary::-webkit-details-marker { display: none; }
+details.fold > summary h3 { display: flex; align-items: baseline; gap: 8px; }
+details.fold > summary h3::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  margin-left: auto;
+  border-right: 1.5px solid var(--slate);
+  border-bottom: 1.5px solid var(--slate);
+  transform: translateY(-3px) rotate(45deg);
+  transition: transform 0.2s ease;
+}
+details.fold:not([open]) > summary h3::after { transform: translateY(1px) rotate(-45deg); }
+details.fold > summary:hover h3::after { border-color: var(--granite); }
+/* Slide open and closed where the browser can animate to auto height. */
+details.fold { interpolate-size: allow-keywords; }
+details.fold::details-content {
+  block-size: 0;
+  overflow: hidden;
+  transition: block-size 0.22s ease, content-visibility 0.22s allow-discrete;
+}
+details.fold[open]::details-content { block-size: auto; }
 
 details.history { margin-top: 24px; }
 details.history summary { cursor: pointer; color: var(--slate); }
@@ -313,6 +344,7 @@ details.history s { text-decoration-color: var(--edge); }
 .toast.error { background: var(--danger); }
 
 @media (prefers-reduced-motion: reduce) {
+  details.fold::details-content, details.fold > summary h3::after { transition: none; }
   .toast { transition: none; }
   .live.pulse::before { animation: none; }
 }
@@ -322,10 +354,7 @@ details.history s { text-decoration-color: var(--edge); }
 @media (max-width: 860px) {
   body { overflow: auto; }
   .bar { flex-wrap: wrap; gap: 10px 14px; padding: 10px 16px; }
-  .search { order: 3; flex-basis: 100%; max-width: none; flex-wrap: wrap; }
-  .search input { flex-basis: 100%; }
-  .modes { flex: 1; }
-  .modes button { flex: 1; padding: 6px 4px; }
+  .search { order: 3; flex-basis: 100%; max-width: none; }
   .layout { flex-direction: column; }
   .map { flex: none; height: 58vh; }
   .panel { width: auto; border-left: 0; border-top: 1px solid var(--contour); padding: 18px 16px 32px; overflow: visible; }

@@ -433,6 +433,20 @@ pub struct Hits {
     pub suggestions: Vec<String>,
     /// When fact-level filters are active, render only matching facts.
     pub only_matched_facts: bool,
+    /// Which kinds of matching found each entity, in channel order (see [`CHANNELS`]).
+    pub via: HashMap<String, Vec<&'static str>>,
+    /// Which kinds of matching found each fact.
+    pub fact_via: HashMap<i64, Vec<&'static str>>,
+}
+
+/// Kinds of matching, in display order: id/alias/name lookup, literal text, words, meaning.
+pub const CHANNELS: [&str; 4] = ["id", "exact", "keyword", "semantic"];
+
+fn note_channel(list: &mut Vec<&'static str>, ch: &'static str) {
+    if !list.contains(&ch) {
+        list.push(ch);
+        list.sort_by_key(|c| CHANNELS.iter().position(|x| x == c));
+    }
 }
 
 // ---------------------------------------------------------------- typo correction
@@ -547,6 +561,21 @@ fn edits1(w: &str) -> Vec<String> {
     }
     out.remove(w);
     out.into_iter().collect()
+}
+
+/// True when `term` already finds something: it is spelled exactly as in the graph, or
+/// it shares a stem with an indexed word ("retry" finds "retried"). Such words are
+/// never "corrected".
+fn known_word(store: &Store, term: &str) -> Result<bool> {
+    if index::df(&store.conn, term)? > 0 {
+        return Ok(true);
+    }
+    Ok(store
+        .conn
+        .prepare_cached("SELECT 1 FROM fts WHERE fts MATCH ?1 LIMIT 1")?
+        .query_row([quote_phrase(term)], |_| Ok(()))
+        .optional()?
+        .is_some())
 }
 
 /// True when `prefix` starts at least one vocabulary word (the user may still be typing it).
@@ -677,6 +706,8 @@ struct Fusion<'a> {
     score: HashMap<String, f64>,
     matched: HashMap<String, Vec<i64>>,
     node_of: HashMap<i64, Option<String>>,
+    via: HashMap<String, Vec<&'static str>>,
+    fact_via: HashMap<i64, Vec<&'static str>>,
 }
 
 impl<'a> Fusion<'a> {
@@ -701,7 +732,7 @@ impl<'a> Fusion<'a> {
     }
 
     /// Add one channel's ranked rows. Returns the number of entities it contributed.
-    fn add(&mut self, rows: &[i64], weight: f64) -> Result<usize> {
+    fn add(&mut self, rows: &[i64], weight: f64, channel: &'static str) -> Result<usize> {
         let mut rank = 0usize;
         let mut seen: HashSet<String> = HashSet::new();
         for &rowid in rows {
@@ -720,7 +751,9 @@ impl<'a> Fusion<'a> {
                 if !m.contains(&oid) {
                     m.push(oid);
                 }
+                note_channel(self.fact_via.entry(oid).or_default(), channel);
             }
+            note_channel(self.via.entry(node.clone()).or_default(), channel);
             if seen.insert(node.clone()) {
                 *self.score.entry(node).or_insert(0.0) += weight / (RRF_K + rank as f64);
                 rank += 1;
@@ -729,7 +762,8 @@ impl<'a> Fusion<'a> {
         Ok(seen.len())
     }
 
-    fn add_entity(&mut self, id: String, weight: f64) {
+    fn add_entity(&mut self, id: String, weight: f64, channel: &'static str) {
+        note_channel(self.via.entry(id.clone()).or_default(), channel);
         *self.score.entry(id).or_insert(0.0) += weight / RRF_K;
     }
 }
@@ -756,6 +790,8 @@ pub fn search(store: &Store, query: &str, o: &SearchOpts) -> Result<Hits> {
                 notes,
                 suggestions,
                 only_matched_facts: o.filter.has_fact_filter(),
+                via: HashMap::new(),
+                fact_via: HashMap::new(),
             });
         }
     }
@@ -781,6 +817,8 @@ pub fn search(store: &Store, query: &str, o: &SearchOpts) -> Result<Hits> {
         score: HashMap::new(),
         matched: HashMap::new(),
         node_of: HashMap::new(),
+        via: HashMap::new(),
+        fact_via: HashMap::new(),
     };
 
     // Exact id / alias / name: a lookup, not a search.
@@ -794,7 +832,7 @@ pub fn search(store: &Store, query: &str, o: &SearchOpts) -> Result<Hits> {
                 .unwrap_or(false),
         };
         if ok {
-            f.add_entity(id.clone(), W_EXACT_ID);
+            f.add_entity(id.clone(), W_EXACT_ID, "id");
         }
     }
     let lookup_only =
@@ -804,10 +842,10 @@ pub fn search(store: &Store, query: &str, o: &SearchOpts) -> Result<Hits> {
     if matches!(o.mode, Mode::Exact) {
         let phrase = query.trim_matches('"');
         let rows = substring_hits(store, phrase, o.case_sensitive, cap)?;
-        f.add(&rows, W_SUBSTRING)?;
+        f.add(&rows, W_SUBSTRING, "exact")?;
         if f.score.is_empty() {
             for t in terms(phrase) {
-                if index::df(&store.conn, &t)? == 0
+                if !known_word(store, &t)?
                     && let Some(c) = correct(store, &t)?
                 {
                     suggestions.push(format!("{t} → {c}"));
@@ -817,7 +855,7 @@ pub fn search(store: &Store, query: &str, o: &SearchOpts) -> Result<Hits> {
     } else if matches!(o.mode, Mode::Hybrid) && !lookup_only {
         for frag in literal_fragments(query) {
             let rows = substring_hits(store, &frag, o.case_sensitive, cap)?;
-            f.add(&rows, W_SUBSTRING)?;
+            f.add(&rows, W_SUBSTRING, "exact")?;
         }
     }
 
@@ -827,7 +865,7 @@ pub fn search(store: &Store, query: &str, o: &SearchOpts) -> Result<Hits> {
         let last = toks.len().saturating_sub(1);
         let mut corrections = Vec::new();
         for (i, t) in toks.iter_mut().enumerate() {
-            if index::df(&store.conn, t)? > 0 || (i == last && is_prefix_of_vocab(store, t)?) {
+            if known_word(store, t)? || (i == last && is_prefix_of_vocab(store, t)?) {
                 continue;
             }
             if let Some(c) = correct(store, t)? {
@@ -841,11 +879,11 @@ pub fn search(store: &Store, query: &str, o: &SearchOpts) -> Result<Hits> {
         let quoted = quote_terms(&toks);
         if !quoted.is_empty() {
             let all = keyword_hits(store, &quoted.join(" AND "), cap)?;
-            let n_all = f.add(&all, W_KEYWORD_ALL)?;
+            let n_all = f.add(&all, W_KEYWORD_ALL, "keyword")?;
             if quoted.len() > 1 && n_all < o.limit {
                 let selective = selective_terms(store, &quoted)?;
                 let any = keyword_hits(store, &selective.join(" OR "), cap)?;
-                f.add(&any, W_KEYWORD_ANY)?;
+                f.add(&any, W_KEYWORD_ANY, "keyword")?;
             }
         }
     }
@@ -860,7 +898,7 @@ pub fn search(store: &Store, query: &str, o: &SearchOpts) -> Result<Hits> {
         };
         match store.semantic_hits(query, k, allowed.as_ref())? {
             Ok(rows) => {
-                f.add(&rows, W_SEMANTIC)?;
+                f.add(&rows, W_SEMANTIC, "semantic")?;
             }
             Err(why) => {
                 if o.mode == Mode::Semantic {
@@ -870,7 +908,7 @@ pub fn search(store: &Store, query: &str, o: &SearchOpts) -> Result<Hits> {
                     let quoted = quote_terms(&terms(query));
                     if !quoted.is_empty() {
                         let rows = keyword_hits(store, &quoted.join(" OR "), cap)?;
-                        f.add(&rows, W_KEYWORD_ANY)?;
+                        f.add(&rows, W_KEYWORD_ANY, "keyword")?;
                     }
                 } else if why != "off" {
                     notes.push(format!("semantic {why}"));
@@ -898,12 +936,16 @@ pub fn search(store: &Store, query: &str, o: &SearchOpts) -> Result<Hits> {
             }
         }
     }
+    let via = f.via;
+    let fact_via = f.fact_via;
     Ok(Hits {
         seeds,
         matched,
         notes,
         suggestions,
         only_matched_facts: o.filter.has_fact_filter(),
+        via,
+        fact_via,
     })
 }
 

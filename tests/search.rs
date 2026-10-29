@@ -166,6 +166,20 @@ fn keyword_search_corrects_typos() {
 }
 
 #[test]
+fn words_that_share_a_stem_are_not_corrected() {
+    let mut s = store();
+    seed(&mut s);
+    remember(
+        &mut s,
+        json!({"observations": [{"entity": "svc:billing", "text": "Failed payments are retried with retries capped at 3"}]}),
+    );
+    // "retry" isn't spelled that way anywhere, but stems like "retried": it finds results as is.
+    let out = s.recall("retry payments", opts(Mode::Keyword)).unwrap();
+    assert!(!out.contains("corrected"), "{out}");
+    assert!(first_entity(&out).contains("Billing"), "{out}");
+}
+
+#[test]
 fn correct_words_and_partial_last_words_are_left_alone() {
     let mut s = store();
     seed(&mut s);
@@ -702,4 +716,54 @@ fn concurrent_worker_and_writes_never_lock_out() {
         )
         .unwrap();
     assert!(out.contains("revised fact"), "{out}");
+}
+
+#[test]
+fn results_record_how_they_were_found() {
+    use cairn::search::{SearchOpts, search};
+    let (mut s, _model) = semantic_store();
+    seed(&mut s);
+    s.embed_pending().unwrap();
+    let f = Filter::default();
+    let run = |q: &str| {
+        search(
+            &s,
+            q,
+            &SearchOpts {
+                mode: Mode::Hybrid,
+                limit: 6,
+                filter: &f,
+                case_sensitive: false,
+            },
+        )
+        .unwrap()
+    };
+
+    // A bare id is a lookup.
+    let h = run("svc:auth");
+    assert_eq!(h.via["svc:auth"], vec!["id"]);
+
+    // An identifier-like token matches literally, and as words.
+    let h = run("RATE_LIMIT_MAX");
+    let via = &h.via["svc:auth"];
+    assert!(via.contains(&"exact"), "{via:?}");
+    let fact = h.matched["svc:auth"][0];
+    assert!(h.fact_via[&fact].contains(&"exact"));
+
+    // Shared words.
+    let h = run("refresh tokens rotate");
+    assert!(h.via["svc:auth"].contains(&"keyword"));
+
+    // Different words, same meaning: only the semantic channel can find it.
+    let h = run("throttling brute force");
+    assert_eq!(h.via["svc:auth"], vec!["semantic"]);
+
+    // Labels come out in a stable display order.
+    for list in h.via.values().chain(h.fact_via.values()) {
+        let pos: Vec<usize> = list
+            .iter()
+            .map(|c| cairn::search::CHANNELS.iter().position(|x| x == c).unwrap())
+            .collect();
+        assert!(pos.windows(2).all(|w| w[0] < w[1]), "{list:?}");
+    }
 }

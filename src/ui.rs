@@ -638,15 +638,19 @@ fn search_api(store: &Store, q: &HashMap<String, String>) -> Result<Value> {
                 ids.iter()
                     .take(3)
                     .filter_map(|f| {
-                        text.query_row([f], |r| r.get::<_, String>(0))
-                            .ok()
-                            .map(|t| json!({"id": f, "text": t}))
+                        text.query_row([f], |r| r.get::<_, String>(0)).ok().map(|t| {
+                            json!({"id": f, "text": t, "via": hits.fact_via.get(f).cloned().unwrap_or_default()})
+                        })
                     })
                     .collect()
             })
             .unwrap_or_default();
         let o = n.as_object_mut().expect("object");
         o.insert("score".into(), json!(score));
+        o.insert(
+            "via".into(),
+            json!(hits.via.get(id).cloned().unwrap_or_default()),
+        );
         o.insert("matched".into(), json!(matched));
         results.push(n);
     }
