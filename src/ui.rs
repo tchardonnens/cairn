@@ -468,14 +468,17 @@ fn neighborhood(store: &Store, start: &str, depth: usize, cap: usize) -> Result<
 /// project picker narrows the map to.
 use crate::pr::PROJECT_TYPES;
 
-/// `project=` value meaning "entities no project reaches".
+/// `project=` value meaning "entities linked to no project".
 const NO_PROJECT: &str = "-";
 
-/// Which project(s) each entity belongs to: the nearest project entity, counting hops
-/// along current relations in either direction. A breadth-first search from all
-/// projects at once, so every entity is settled exactly once, at its shortest distance
-/// (cycles can't loop it). An entity equally close to several projects, like a person
-/// working on two, belongs to each of them; a project entity belongs only to itself.
+/// How far a project reaches: its direct links only.
+const MAX_HOPS: u32 = 1;
+
+/// Which project(s) each entity belongs to: the project entities it is directly
+/// linked to by a current relation, in either direction. Nothing further away counts,
+/// so a project shows only what was explicitly tied to it. An entity linked to several
+/// projects, like a person working on two, belongs to each; a project entity belongs
+/// only to itself.
 struct Territories {
     /// `(id, name, type)` of each project entity, by name.
     projects: Vec<(String, String, String)>,
@@ -516,8 +519,9 @@ impl Territories {
             owners.insert(id.clone(), (0, vec![i]));
             frontier.push(id.clone());
         }
+        // One hop only: the frontier never grows past the projects' direct links.
         let mut dist = 0;
-        while !frontier.is_empty() {
+        while !frontier.is_empty() && dist < MAX_HOPS {
             let mut next = Vec::new();
             for u in &frontier {
                 let mine = owners[u].1.clone();
@@ -545,7 +549,7 @@ impl Territories {
         Ok(Self { projects, owners })
     }
 
-    /// Entities in scope for a `project=` value, nearest first, or `None` if unknown.
+    /// Entities in scope for a `project=` value, the project first, or `None` if unknown.
     fn scope(&self, store: &Store, project: &str) -> Result<Option<Vec<String>>> {
         if project == NO_PROJECT {
             let all: Vec<String> = store
@@ -620,6 +624,7 @@ fn graph(store: &Store, q: &HashMap<String, String>) -> Result<Value> {
         .clamp(1, 2000);
     let filter = filter_from_query(q);
     let mut scope_total = None;
+    let mut scoped = false;
     let mut ids: Vec<String> = if let Some(focus) = q.get("focus").filter(|f| !f.is_empty()) {
         let id = store
             .resolve(focus)?
@@ -632,6 +637,7 @@ fn graph(store: &Store, q: &HashMap<String, String>) -> Result<Value> {
         neighborhood(store, &id, depth, limit)?
     } else if let Some(mut scope) = project_scope(store, q)? {
         scope_total = Some(scope.len() as i64);
+        scoped = true;
         scope.truncate(limit);
         scope
     } else if !filter.is_empty() {
@@ -643,8 +649,9 @@ fn graph(store: &Store, q: &HashMap<String, String>) -> Result<Value> {
             .query_map([limit as i64], |r| r.get(0))?
             .collect::<std::result::Result<_, _>>()?
     };
-    // Entities the page asked to keep visible (search results, selection).
-    if let Some(inc) = q.get("include") {
+    // Entities the page asked to keep visible (search results, selection). Watching a
+    // project shows nothing beyond it, so outside entities aren't brought in then.
+    if let Some(inc) = q.get("include").filter(|_| !scoped) {
         for raw in inc
             .split(',')
             .map(str::trim)

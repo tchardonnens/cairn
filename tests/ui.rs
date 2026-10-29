@@ -298,14 +298,14 @@ fn narrows_the_map_to_a_project() {
         ],
         "relations": [
             {"from": "svc:a1", "rel": "part_of", "to": "project:a"},
+            // two hops away: not part of A's view
             {"from": "mod:a2", "rel": "part_of", "to": "svc:a1"},
-            // a cycle inside A must not loop the walk
             {"from": "svc:a1", "rel": "calls", "to": "mod:a2"},
             {"from": "svc:b1", "rel": "part_of", "to": "project:b"},
             // a person on both projects belongs to both...
             {"from": "person:ina", "rel": "works_on", "to": "project:a"},
             {"from": "person:ina", "rel": "works_on", "to": "project:b"},
-            // ...but what B owns stays in B even though Ina links to it
+            // ...but what Ina links to stays out of A
             {"from": "person:ina", "rel": "owns", "to": "svc:b1"},
             {"from": "concept:lonely", "rel": "relates_to", "to": "concept:other"}
         ]
@@ -325,9 +325,9 @@ fn narrows_the_map_to_a_project() {
 
     let list = http(p, "GET", "/api/projects", &[], "").json();
     assert_eq!(list["projects"][0]["name"], "Alpha");
-    assert_eq!(list["projects"][0]["entities"], 4, "{list}");
+    assert_eq!(list["projects"][0]["entities"], 3, "{list}");
     assert_eq!(list["projects"][1]["entities"], 3, "{list}");
-    assert_eq!(list["unassigned"], 2);
+    assert_eq!(list["unassigned"], 3);
 
     let ids = |project: &str| -> Vec<String> {
         let g = http(p, "GET", &format!("/api/graph?project={project}"), &[], "").json();
@@ -341,12 +341,34 @@ fn narrows_the_map_to_a_project() {
         assert_eq!(g["total"], v.len(), "{g}");
         v
     };
-    assert_eq!(
-        ids("project:a"),
-        ["mod:a2", "person:ina", "project:a", "svc:a1"]
-    );
+    assert_eq!(ids("project:a"), ["person:ina", "project:a", "svc:a1"]);
     assert_eq!(ids("project:b"), ["person:ina", "project:b", "svc:b1"]);
-    assert_eq!(ids("-"), ["concept:lonely", "concept:other"]);
+    assert_eq!(ids("-"), ["concept:lonely", "concept:other", "mod:a2"]);
+    // Search results and selections outside the project stay off its map.
+    let g = http(
+        p,
+        "GET",
+        "/api/graph?project=project:a&include=svc:b1,mod:a2,svc:a1",
+        &[],
+        "",
+    )
+    .json();
+    let mut shown: Vec<&str> = g["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["id"].as_str().unwrap())
+        .collect();
+    shown.sort();
+    assert_eq!(shown, ["person:ina", "project:a", "svc:a1"]);
+    // Relations among what's shown are kept: Ina works on A.
+    let edges = g["edges"].as_array().unwrap();
+    assert!(
+        edges
+            .iter()
+            .any(|e| e["src"] == "person:ina" && e["dst"] == "project:a")
+    );
+    assert!(edges.iter().all(|e| e["dst"] != "svc:b1"));
     assert_eq!(
         http(p, "GET", "/api/graph?project=project:nope", &[], "").status,
         422

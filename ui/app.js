@@ -249,6 +249,17 @@ function setGraph(data) {
   for (const e of G.edges) { G.adj.get(e.src).add(e.dst); G.adj.get(e.dst).add(e.src); }
   let spiral = 0;
   const fresh = [];
+  // Watching a project on a fresh map: start it at the centre with its links in a ring
+  // around it, so the layout settles into a star instead of drifting to one side.
+  const hub = old.size === 0 && UI.project && !UI.focus ? G.byId.get(UI.project) : null;
+  if (hub) {
+    const ring = nodes.filter((n) => n !== hub);
+    hub.x = 0; hub.y = 0;
+    ring.forEach((n, i) => {
+      const a = (i / ring.length) * Math.PI * 2 + 0.3;
+      n.x = Math.cos(a) * 150; n.y = Math.sin(a) * 150;
+    });
+  }
   for (const n of nodes) {
     n.r = radius(n);
     measure(n);
@@ -865,7 +876,9 @@ function setProject(id, reload = true) {
   UI.focus = null; $('#focus').hidden = true;
   UI.sel = null; UI.node = null;
   overviewData = null;
-  refitWhenSettled = true;
+  // A different set of entities: lay it out afresh and fit it, like a first load,
+  // instead of keeping positions from the previous view.
+  G.byId = new Map(); G.nodes = []; G.edges = []; G.adj = new Map();
   refresh();
 }
 
@@ -1164,8 +1177,8 @@ function overviewView() {
   if (cur) {
     out.push(h('h2', null, cur.name));
     out.push(h('p', { class: 'muted small' }, cur.none
-      ? `${plural(cur.entities, 'entity', 'entities')} no project entity reaches.`
-      : `${plural(cur.entities, 'entity', 'entities')} closer to this project than to any other.`));
+      ? `${plural(cur.entities, 'entity', 'entities')} linked to no project.`
+      : `The project and the ${plural(cur.entities - 1, 'entity', 'entities')} directly linked to it.`));
     if (!cur.none) out.push(h('div', { class: 'actions' },
       h('button', { type: 'button', class: 'btn', onclick: () => select(cur.id) }, 'Open project entity'),
       h('button', { type: 'button', class: 'btn', onclick: () => setProject('') }, 'Show all projects')));
@@ -1205,7 +1218,9 @@ function overviewView() {
   if (ov && ov.prs && ov.prs.length) out.push(pullRequests(ov.prs));
   if (G.total > G.nodes.length && !UI.focus) {
     out.push(h('p', { class: 'muted small more' },
-      `The map shows the ${G.nodes.length} ${UI.project ? 'nearest' : 'most used'} of ${G.total} entities. Search to bring any of the others in.`));
+      UI.project
+        ? `The map shows ${G.nodes.length} of the ${G.total} entities linked to this project.`
+        : `The map shows the ${G.nodes.length} most used of ${G.total} entities. Search to bring any of the others in.`));
   }
   return out;
 }
