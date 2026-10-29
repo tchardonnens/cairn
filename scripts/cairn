@@ -33,7 +33,9 @@ start_build() {
     rm -rf "$LOCK" # stale: its builder is gone
   fi
   mkdir "$LOCK" 2>/dev/null || return 0
-  script='cargo install --path "$1" --root "$2" --locked; s=$?; rm -rf "$3"; exit $s'
+  # Build artifacts go to the data dir too: the plugin dir belongs to the host, which
+  # may rewrite it at any time (Codex does), and it is replaced on every update.
+  script='cargo install --path "$1" --root "$2" --target-dir "$2/target" --locked; s=$?; rm -rf "$3"; exit $s'
   if command -v setsid >/dev/null 2>&1; then
     setsid sh -c "$script" cairn-build "$ROOT" "$DATA" "$LOCK" </dev/null >"$DATA/build.log" 2>&1 &
   elif command -v perl >/dev/null 2>&1; then
