@@ -874,7 +874,9 @@ function renderPanel() {
   const p = $('#panel');
   const scroll = p.scrollTop;
   p.replaceChildren();
-  const view = UI.sel && UI.node ? entityView(UI.node) : UI.search ? resultsView(UI.search) : overviewView();
+  const results = !(UI.sel && UI.node) && !!UI.search;
+  const view = UI.sel && UI.node ? entityView(UI.node) : results ? resultsView(UI.search) : overviewView();
+  document.body.classList.toggle('searching', results); // results get 3/4 of the screen
   p.append(...[projectPicker(), ...view].filter((el) => el != null)); // append(null) would print "null"
 
   p.scrollTop = UI.sel && UI.node && UI.node.id === p.dataset.id ? scroll : 0;
@@ -1139,6 +1141,13 @@ const VIA = {
   semantic: ['Meaning', 'Similar in meaning, even with different words'],
 };
 
+/** Text with the searched words highlighted, built as nodes (never as HTML). */
+function marked(text, words) {
+  if (!words.length) return text;
+  const re = new RegExp(`(${words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')})`, 'ig');
+  return text.split(re).map((part, i) => (i % 2 ? h('mark', null, part) : part));
+}
+
 function viaLabels(via, inline = false) {
   const list = (via || []).filter((v) => VIA[v]);
   if (!list.length) return null;
@@ -1148,7 +1157,8 @@ function viaLabels(via, inline = false) {
 
 function resultsView(s) {
   const out = [];
-  out.push(h('h2', null, s.results.length ? plural(s.results.length, 'match', 'matches') : 'No matches'));
+  out.push(h('h2', null, s.results.length ? plural(s.results.length, 'match', 'matches') : 'No matches',
+    h('span', { class: 'n' }, ` for “${UI.query.trim()}”`)));
   if (s.error) out.push(h('p', { class: 'note' }, s.error));
   for (const note of s.notes || []) {
     if (note.startsWith('filter ')) continue;
@@ -1162,13 +1172,16 @@ function resultsView(s) {
     } else out.push(h('p', { class: 'note' }, note));
   }
   if (!s.results.length) out.push(h('p', { class: 'muted' }, 'Nothing remembered about this yet.'));
-  const list = h('ul', { class: 'list' });
+  const list = h('ul', { class: 'results' });
+  const words = UI.query.trim().split(/\s+/).filter((w) => w.length > 1);
   for (const r of s.results) {
+    const more = r.matched.length - 2;
     list.append(h('li', null, h('button', { type: 'button', class: 'result', onclick: () => select(r.id) },
-      h('div', { class: 'name' }, r.name),
-      h('div', { class: 'line' }, iconEl(r.type), r.type, h('code', { class: 'id' }, r.id)),
-      viaLabels(r.via),
-      r.matched.map((f) => h('blockquote', null, f.text, f.via && f.via.length ? viaLabels(f.via, true) : null)),
+      h('div', { class: 'head' }, iconEl(r.type), h('span', { class: 'name' }, marked(r.name, words)), viaLabels(r.via)),
+      h('div', { class: 'line' }, r.type, ' · ', h('code', { class: 'id' }, r.id), ` · ${plural(r.degree, 'link', 'links')} · ${ago(r.updated_at)}`),
+      r.summary ? h('p', { class: 'summary' }, marked(r.summary, words)) : null,
+      r.matched.slice(0, 2).map((f) => h('blockquote', null, marked(f.text, words))),
+      more > 0 ? h('p', { class: 'more-facts' }, `+${plural(more, 'more matching fact', 'more matching facts')}`) : null,
     )));
   }
   out.push(list);
