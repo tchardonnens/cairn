@@ -227,8 +227,15 @@ const LABEL_LINE = 15;   // title line height
 const MIN_TITLE_PX = 9;  // fitting the view never makes titles smaller than this
 const BOX_PAD = 8;       // minimum clear space between two entities' boxes
 
+/** Entities saved without a title carry their id as name ("decision:split-storage"); show it as words. */
+function displayName(n) {
+  const m = n.name === n.id && /^[a-z_]+:(.+)$/.exec(n.name);
+  return m ? m[1].replace(/[-_]+/g, ' ').replace(/^./, (c) => c.toUpperCase()) : n.name;
+}
+
 function labelText(n) {
-  return n.name.length > 34 ? n.name.slice(0, 33) + '…' : n.name;
+  const name = displayName(n);
+  return name.length > 34 ? name.slice(0, 33) + '…' : name;
 }
 
 /** Each entity's footprint: its badge plus its title, as a box around (x, y). */
@@ -1009,7 +1016,7 @@ function projectPicker() {
 }
 
 function entityButton(id, name, type) {
-  return h('button', { type: 'button', class: type ? 'link with-icon' : 'link', onclick: () => select(id) }, type ? iconEl(type) : null, h('span', null, name));
+  return h('button', { type: 'button', class: type ? 'link with-icon' : 'link', onclick: () => select(id) }, type ? iconEl(type) : null, h('span', null, displayName({ id, name })));
 }
 
 /** A section that folds away. Its open state survives re-renders and reloads. */
@@ -1060,10 +1067,10 @@ function entityView(n) {
   out.push(back);
 
   if (UI.editing === 'entity') {
-    out.push(h('h2', null, n.name));
+    out.push(h('h2', null, displayName(n)));
     out.push(entityForm(n));
   } else {
-    out.push(h('h2', null, n.name));
+    out.push(h('h2', null, displayName(n)));
     out.push(h('div', { class: 'identity' },
       h('span', { class: 'type' }, iconEl(n.type), n.type),
       h('code', { class: 'id', title: 'Copy id' }, n.id),

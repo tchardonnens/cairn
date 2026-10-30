@@ -85,6 +85,9 @@ code, .id { font-family: var(--mono); font-size: 0.8125em; }
   background: var(--mist);
 }
 .search input::placeholder { color: var(--slate); }
+.search { position: relative; }
+.search .key { position: absolute; right: 10px; pointer-events: none; font: 0.75rem var(--mono); color: var(--slate); border: 1px solid var(--contour); border-radius: 5px; padding: 0 6px; }
+.search:focus-within .key { display: none; }
 
 
 .status { margin-left: auto; display: flex; align-items: center; gap: 14px; color: var(--slate); font-size: var(--step--1); flex: none; white-space: nowrap; }
