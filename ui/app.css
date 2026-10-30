@@ -438,3 +438,16 @@ body.resizing { cursor: col-resize; user-select: none; }
   .legend { flex-wrap: nowrap; overflow-x: auto; max-width: calc(100% - 150px); scrollbar-width: none; }
   .legend button { white-space: nowrap; }
 }
+
+/* Links to outside sources: platform logo + short label. */
+.links { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 12px; }
+.ext {
+  display: inline-flex; align-items: center; gap: 5px; max-width: 100%; vertical-align: baseline;
+  padding: 0 8px 0 6px; border: 1px solid var(--contour); border-radius: 999px; background: var(--mist);
+  color: var(--granite); text-decoration: none; font-size: var(--step--1); line-height: 1.6;
+}
+.ext:hover { border-color: var(--trail); color: var(--trail); }
+.ext:focus-visible { outline: 2px solid var(--trail); outline-offset: 1px; }
+.ext svg { width: 13px; height: 13px; flex: none; fill: currentColor; }
+.ext.plain svg { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.ext span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
