@@ -130,7 +130,7 @@ const UI = {
   query: '',
   focus: null,        // id whose neighborhood is shown, or null for the whole graph
   keep: new Set(),    // ids to keep loaded (search results, selection)
-  hidden: new Set(),  // hidden types
+  hidden: new Set(JSON.parse(readSaved('cairn.hidden') || '["issue","pull_request"]')), // hidden types; issues and PRs live in the Issues tab
   stats: null,
   version: null,
   editing: null,      // what form is open in the panel
@@ -293,8 +293,9 @@ function setGraph(data) {
 }
 
 function tick() {
-  const N = G.nodes, a = G.alpha;
-  const gy = 5 * Math.min(2, Math.max(0.6, (V.w || 1) / (V.h || 1)));
+  // Hidden types take no part in the layout, so they leave no holes or tangles behind.
+  const N = G.nodes.filter(visible), a = G.alpha;
+  const gy = 3 * Math.min(2, Math.max(0.6, (V.w || 1) / (V.h || 1)));
   for (let i = 0; i < N.length; i++) {
     const p = N[i];
     for (let j = i + 1; j < N.length; j++) {
@@ -310,6 +311,7 @@ function tick() {
   }
   separate(0.6);
   for (const e of G.edges) {
+    if (!visible(e.s) || !visible(e.t)) continue;
     const p = e.s, q = e.t;
     const dx = q.x - p.x, dy = q.y - p.y, d = Math.hypot(dx, dy) || 1;
     const f = (d - (44 + p.r + q.r)) * 0.035 * a;
@@ -342,7 +344,7 @@ function settleOverlaps() {
  * and the other one moves the whole way. Returns how many pairs overlapped.
  */
 function separate(strength) {
-  const N = G.nodes;
+  const N = G.nodes.filter(visible);
   let overlaps = 0;
   for (let i = 0; i < N.length; i++) {
     const p = N[i];
@@ -383,7 +385,7 @@ let userMoved = false;
 
 const toScreen = (x, y) => [(x - V.x) * V.k + V.w / 2, (y - V.y) * V.k + V.h / 2];
 const toWorld = (sx, sy) => [(sx - V.w / 2) / V.k + V.x, (sy - V.h / 2) / V.k + V.y];
-const visible = (n) => !UI.hidden.has(n.type);
+const visible = (n) => !UI.hidden.has(n.type) || n.id === UI.sel;
 
 function fit(animate = true) {
   const ns = G.nodes.filter(visible);
@@ -560,9 +562,9 @@ function draw() {
     if (!visible(e.s) || !visible(e.t)) continue;
     const on = sel && (e.src === sel || e.dst === sel);
     const dim = (m && !(m.has(e.src) && m.has(e.dst))) || (sel && !on);
-    c.globalAlpha = dim ? 0.18 : 0.85;
+    c.globalAlpha = dim ? 0.12 : on ? 0.95 : 0.4;
     c.strokeStyle = e.stale ? T.lichen : on ? T.trail : T.edge;
-    c.lineWidth = (on ? 2 : 1.2) / Math.sqrt(V.k);
+    c.lineWidth = (on ? 2 : 1) / Math.sqrt(V.k);
     c.setLineDash(e.stale ? [5 / V.k, 4 / V.k] : []);
     const dx = e.t.x - e.s.x, dy = e.t.y - e.s.y, d = Math.hypot(dx, dy) || 1, ux = dx / d, uy = dy / d;
     const x0 = e.s.x + ux * e.s.r, y0 = e.s.y + uy * e.s.r, x1 = e.t.x - ux * (e.t.r + 3), y1 = e.t.y - uy * (e.t.r + 3);
@@ -640,7 +642,8 @@ function drawLabels(sel, near, faded) {
     else if (UI.matches && UI.matches.has(n.id)) p = 4;
     else if (near && near.has(n.id)) p = 3;
     else if (n.pinned) p = 2;
-    if (!readable && p < 2) continue;
+    else if (n.type === 'project' || G.adj.get(n.id).size >= 6) p = 1; // hubs keep a title zoomed out
+    if (!readable && p < 1) continue;
     want.push([p, n]);
   }
   want.sort((a, b) => b[0] - a[0]);
@@ -840,7 +843,12 @@ function renderLegend() {
     const shown = !UI.hidden.has(t.type);
     el.append(h('button', {
       type: 'button', 'aria-pressed': String(shown), title: shown ? `Hide ${t.type}` : `Show ${t.type}`,
-      onclick: () => { if (shown) UI.hidden.add(t.type); else UI.hidden.delete(t.type); renderLegend(); dirty = true; },
+      onclick: () => {
+        if (shown) UI.hidden.add(t.type); else UI.hidden.delete(t.type);
+        try { localStorage.setItem('cairn.hidden', JSON.stringify([...UI.hidden])); } catch { /* storage unavailable */ }
+        G.alpha = Math.max(G.alpha, 0.5); refitWhenSettled = !UI.sel; // re-lay out without the hidden type
+        renderLegend(); dirty = true;
+      },
     }, iconEl(t.type), t.type, h('span', { class: 'count' }, t.count)));
   }
 }
