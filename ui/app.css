@@ -208,7 +208,7 @@ code, .id { font-family: var(--mono); font-size: 0.8125em; }
 /* ---------------------------------------------------------------- panel */
 
 .panel {
-  width: 400px;
+  width: var(--panel-w, 400px);
   flex: none;
   overflow-y: auto;
   padding: 22px 24px 40px;
@@ -233,7 +233,7 @@ code, .id { font-family: var(--mono); font-size: 0.8125em; }
 .pr-chip[data-state="open"] { border-color: var(--trail); color: var(--trail); }
 .pr-chip[data-state="merged"], .pr-chip[data-state="closed"] { color: var(--slate); }
 
-.panel h2 { font-size: var(--step-3); line-height: 1.15; font-weight: 600; margin: 0 0 6px; overflow-wrap: anywhere; }
+.panel h2 { font-size: var(--step-2); line-height: 1.2; font-weight: 600; margin: 0 0 6px; overflow-wrap: anywhere; }
 .panel h3 { font-size: var(--step-1); font-weight: 600; margin: 28px 0 8px; display: flex; align-items: baseline; gap: 8px; }
 .panel h3 .n { color: var(--slate); font-weight: 400; font-size: var(--step-0); }
 .panel p { margin: 0 0 10px; }
@@ -402,6 +402,12 @@ details.history s { text-decoration-color: var(--edge); }
   .live.pulse::before { animation: none; }
 }
 
+.panel-resize { flex: none; width: 6px; margin-right: -6px; position: relative; z-index: 4; cursor: col-resize; touch-action: none; }
+.panel-resize::after { content: ""; position: absolute; top: 0; bottom: 0; left: 2px; width: 2px; background: transparent; transition: background 120ms; }
+.panel-resize:hover::after, .panel-resize.dragging::after, .panel-resize:focus-visible::after { background: var(--trail); }
+.panel-resize:focus-visible { outline: none; }
+body.resizing { cursor: col-resize; user-select: none; }
+
 /* ---------------------------------------------------------------- narrow */
 
 @media (max-width: 860px) {
@@ -410,6 +416,7 @@ details.history s { text-decoration-color: var(--edge); }
   .search { order: 3; flex-basis: 100%; max-width: none; }
   .layout { flex-direction: column; }
   .map { flex: none; height: 58vh; }
+  .panel-resize { display: none; }
   .panel { width: auto; border-left: 0; border-top: 1px solid var(--contour); padding: 18px 16px 32px; overflow: visible; }
   .legend { flex-wrap: nowrap; overflow-x: auto; max-width: calc(100% - 150px); scrollbar-width: none; }
   .legend button { white-space: nowrap; }

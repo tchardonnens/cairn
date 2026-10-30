@@ -1401,6 +1401,48 @@ function highlightIssue(id, on) {
   else el.querySelector(`.issue-card[data-id="${CSS.escape(id)}"]`)?.classList.add('near');
 }
 
+// ------------------------------------------------------------------ panel width
+
+const PANEL_MIN = 300;
+function setPanelWidth(w, save) {
+  const max = Math.max(PANEL_MIN, Math.round(window.innerWidth * 0.7));
+  const v = Math.round(Math.min(max, Math.max(PANEL_MIN, w)));
+  document.documentElement.style.setProperty('--panel-w', v + 'px');
+  const sep = $('#panelResize');
+  sep.setAttribute('aria-valuenow', v); sep.setAttribute('aria-valuemin', PANEL_MIN); sep.setAttribute('aria-valuemax', max);
+  if (save) try { localStorage.setItem('cairn.panelWidth', String(v)); } catch { /* storage unavailable */ }
+}
+{
+  const sep = $('#panelResize');
+  const saved = Number(readSaved('cairn.panelWidth'));
+  setPanelWidth(saved > 0 ? saved : 400, false);
+  let drag = null;
+  sep.addEventListener('pointerdown', (ev) => {
+    sep.setPointerCapture(ev.pointerId);
+    drag = { x: ev.clientX, w: $('#panel').getBoundingClientRect().width };
+    sep.classList.add('dragging'); document.body.classList.add('resizing');
+  });
+  // The panel is on the right, so dragging left widens it.
+  sep.addEventListener('pointermove', (ev) => { if (drag) setPanelWidth(drag.w + drag.x - ev.clientX, false); });
+  const end = () => {
+    if (!drag) return;
+    drag = null;
+    sep.classList.remove('dragging'); document.body.classList.remove('resizing');
+    setPanelWidth($('#panel').getBoundingClientRect().width, true);
+  };
+  sep.addEventListener('pointerup', end);
+  sep.addEventListener('pointercancel', end);
+  sep.addEventListener('dblclick', () => setPanelWidth(400, true));
+  sep.addEventListener('keydown', (ev) => {
+    const step = ev.shiftKey ? 80 : 20, w = $('#panel').getBoundingClientRect().width;
+    if (ev.key === 'ArrowLeft') setPanelWidth(w + step, true);
+    else if (ev.key === 'ArrowRight') setPanelWidth(w - step, true);
+    else return;
+    ev.preventDefault();
+  });
+  window.addEventListener('resize', () => setPanelWidth($('#panel').getBoundingClientRect().width, false));
+}
+
 // ------------------------------------------------------------------ search box
 
 const form = $('#searchForm');
