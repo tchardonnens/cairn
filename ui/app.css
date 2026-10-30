@@ -127,15 +127,20 @@ code, .id { font-family: var(--mono); font-size: 0.8125em; }
   left: 12px;
   bottom: 12px;
   display: flex;
-  flex-wrap: wrap;
-  gap: 2px 14px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  gap: 14px;
   max-width: calc(100% - 180px);
+  mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent);
   padding: 4px 12px;
   border-radius: 10px;
   background: color-mix(in srgb, var(--mist) 86%, transparent);
 }
 .legend button {
   display: inline-flex;
+  flex: none;
+  white-space: nowrap;
   align-items: center;
   gap: 7px;
   border: 0;
@@ -181,7 +186,7 @@ code, .id { font-family: var(--mono); font-size: 0.8125em; }
 .issue-toolbar { display: flex; align-items: center; gap: 18px; margin-bottom: 10px; }
 .issue-graph { position: relative; flex: none; }
 .issue-edges { position: absolute; inset: 0; overflow: visible; }
-.issue-edges path { fill: none; stroke: var(--edge); stroke-width: 1.4; opacity: 0.55; transition: opacity 120ms, stroke 120ms; }
+.issue-edges path { fill: none; stroke: var(--edge); stroke-width: 1.2; opacity: 0.3; transition: opacity 120ms, stroke 120ms; }
 .issue-edges marker path { fill: var(--edge); stroke: none; opacity: 1; }
 .issues.hovering .issue-edges path[data-src] { opacity: 0.12; }
 .issues.hovering .issue-edges path.hot { opacity: 1; stroke: var(--trail); stroke-width: 2; }
@@ -234,8 +239,8 @@ code, .id { font-family: var(--mono); font-size: 0.8125em; }
 .pr-chip[data-state="merged"], .pr-chip[data-state="closed"] { color: var(--slate); }
 
 .panel h2 { font-size: var(--step-2); line-height: 1.2; font-weight: 600; margin: 0 0 6px; overflow-wrap: anywhere; }
-.panel h3 { font-size: var(--step-1); font-weight: 600; margin: 28px 0 8px; display: flex; align-items: baseline; gap: 8px; }
-.panel h3 .n { color: var(--slate); font-weight: 400; font-size: var(--step-0); }
+.panel h3 { font-size: var(--step-0); font-weight: 600; margin: 32px 0 4px; display: flex; align-items: baseline; gap: 8px; }
+.panel h3 .n { color: var(--slate); font-weight: 400; font-size: var(--step--1); }
 .panel p { margin: 0 0 10px; }
 .panel .path { overflow-wrap: anywhere; }
 .muted { color: var(--slate); }
@@ -275,7 +280,7 @@ code, .id { font-family: var(--mono); font-size: 0.8125em; }
 .small { font-size: var(--step--1); }
 
 .list { list-style: none; margin: 0; padding: 0; }
-.list > li { padding: 10px 0; border-top: 1px solid var(--contour); }
+.list > li { padding: 8px 0; border-top: 1px solid color-mix(in srgb, var(--contour) 55%, transparent); }
 .list > li:first-child { border-top: 0; }
 
 .fact p { margin: 0; }
@@ -451,3 +456,15 @@ body.resizing { cursor: col-resize; user-select: none; }
 .ext svg { width: 13px; height: 13px; flex: none; fill: currentColor; }
 .ext.plain svg { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .ext span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Hierarchy: one primary action, destructive one kept quiet and apart. */
+.actions .quiet { margin-left: auto; border-color: transparent; background: none; }
+.actions .quiet:hover { border-color: var(--danger); }
+.actions .quiet.armed { margin-left: auto; }
+/* Rows in lists: colour and icon mark the link; underline only on hover. */
+.list .link.with-icon span { text-decoration-color: transparent; }
+.list .link.with-icon:hover span { text-decoration-color: var(--trail); }
+.rel { flex-wrap: nowrap; }
+.rel .link.with-icon { min-width: 0; }
+.rel .link.with-icon span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rel .verb, .rel .when { flex: none; }

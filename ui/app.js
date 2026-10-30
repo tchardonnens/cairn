@@ -682,8 +682,11 @@ function drawLabels(sel, near, faded) {
       if (!visible(e.s) || !visible(e.t)) continue;
       const [ax, ay] = toScreen(e.s.x, e.s.y), [bx, by] = toScreen(e.t.x, e.t.y);
       const mx = (ax + bx) / 2, my = (ay + by) / 2, text = relText(e.rel);
+      const hw = c.measureText(text).width / 2 + 5, box = [mx - hw, my - 9, mx + hw, my + 9];
+      if (boxes.some((b) => box[0] < b[2] && box[2] > b[0] && box[1] < b[3] && box[3] > b[1])) continue; // titles win over verbs
+      boxes.push(box);
       c.globalAlpha = 1;
-      c.strokeStyle = T.mist; c.lineWidth = 4; c.strokeText(text, mx, my);
+      c.fillStyle = T.mist; c.beginPath(); c.roundRect(box[0], box[1], hw * 2, 18, 9); c.fill();
       c.fillStyle = e.stale ? T.lichen : T.trail; c.fillText(text, mx, my);
     }
   }
@@ -1026,8 +1029,8 @@ function collapsible(key, heading, ...body) {
 }
 
 /** A button that asks for a second click before doing something destructive. */
-function armed(label, confirmLabel, fn) {
-  const b = h('button', { type: 'button', class: 'btn danger' }, label);
+function armed(label, confirmLabel, fn, cls = 'btn danger') {
+  const b = h('button', { type: 'button', class: cls }, label);
   let timer;
   b.addEventListener('click', () => {
     if (b.classList.contains('armed')) { clearTimeout(timer); fn(); return; }
@@ -1075,10 +1078,10 @@ function entityView(n) {
     if (aka.length) out.push(h('p', { class: 'muted small' }, 'Also known as ', aka.join(', ')));
     out.push(h('p', { class: 'muted small' }, `Updated ${ago(n.updated_at)}, first remembered ${ago(n.created_at)}`));
     out.push(h('div', { class: 'actions' },
-      h('button', { type: 'button', class: 'btn', onclick: () => { UI.editing = 'entity'; renderPanel(); } }, 'Edit'),
+      h('button', { type: 'button', class: 'btn primary', onclick: () => { UI.editing = 'entity'; renderPanel(); } }, 'Edit'),
       h('button', { type: 'button', class: 'btn', onclick: () => act(() => tool('remember', { entities: [{ id: n.id, pinned: !n.pinned }] }), n.pinned ? 'Unpinned' : 'Pinned') }, n.pinned ? 'Unpin' : 'Pin'),
       h('button', { type: 'button', class: 'btn', onclick: () => explore(n.id) }, 'Explore around'),
-      armed('Forget', 'Forget it and its facts?', () => act(async () => { await tool('forget', { entity: n.id }); UI.sel = null; }, 'Forgotten')),
+      armed('Forget', 'Forget it and its facts?', () => act(async () => { await tool('forget', { entity: n.id }); UI.sel = null; }, 'Forgotten'), 'btn danger quiet'),
     ));
   }
 
