@@ -1315,6 +1315,7 @@ function overviewView() {
     } else out.push(h('p', { class: 'muted small' }, cur.none
       ? `${plural(cur.entities, 'entity', 'entities')} linked to no project.`
       : `The project and the ${plural(cur.entities - 1, 'entity', 'entities')} directly linked to it.`));
+    if (!cur.none && !cur.mine) out.push(issueProgress());
     if (!cur.none && !cur.mine) out.push(h('div', { class: 'actions' },
       h('button', { type: 'button', class: 'btn', onclick: () => select(cur.id) }, 'Open project entity'),
       h('button', { type: 'button', class: 'btn', onclick: () => setProject('') }, 'Show all projects')));
@@ -1405,6 +1406,26 @@ async function loadIssues() {
   if (!cur || cur.none || cur.mine) { UI.issues = null; renderTabs(); return; }
   try { UI.issues = await api('/api/issues?project=' + encodeURIComponent(cur.id)); } catch { UI.issues = null; }
   renderTabs();
+  if (!UI.sel && !UI.search && !UI.editing) renderPanel(); // the overview shows issue progress
+}
+
+/** Project status at a glance: done / in progress / to do, and what can start now. */
+function issueProgress() {
+  const D = UI.issues;
+  if (!D || !D.issues.length) return null;
+  const kind = new Map(D.issues.map((i) => [i.id, issueKind(i.state)]));
+  const n = { closed: 0, active: 0, todo: 0 };
+  for (const k of kind.values()) n[k]++;
+  const blocked = new Set(D.blocks.filter((e) => kind.get(e.src) !== 'closed').map((e) => e.dst));
+  const ready = D.issues.filter((i) => kind.get(i.id) === 'todo' && !blocked.has(i.id)).length;
+  const total = D.issues.length, pct = (k) => `${(100 * n[k]) / total}%`;
+  return h('div', { class: 'progress' },
+    h('div', { class: 'bar-track', role: 'img', 'aria-label': `${n.closed} done, ${n.active} in progress, ${n.todo} to do` },
+      h('span', { class: 'seg closed', style: { width: pct('closed') } }),
+      h('span', { class: 'seg active', style: { width: pct('active') } })),
+    h('p', { class: 'small muted' },
+      h('strong', null, `${n.closed}/${total} done`), ` · ${n.active} in progress · ${n.todo} to do · `,
+      h('button', { type: 'button', class: 'link small', onclick: () => setTab('issues') }, `${ready} ready to start`)));
 }
 
 function setTab(tab) {
@@ -1495,14 +1516,18 @@ function renderIssues() {
     svg.append(path);
   }
 
+  // Ready = to do with every blocker done (blockers may be hidden done issues, so use all of D).
+  const kindOf = new Map(D.issues.map((i) => [i.id, issueKind(i.state)]));
+  const waiting = new Set(D.blocks.filter((e) => kindOf.get(e.src) !== 'closed').map((e) => e.dst));
   const card = (i, place) => {
     const kind = issueKind(i.state);
+    const ready = kind === 'todo' && !waiting.has(i.id);
     const el = h('button', {
-      type: 'button', class: 'issue-card ' + kind, 'data-id': i.id, title: i.name,
+      type: 'button', class: 'issue-card ' + kind + (ready ? ' ready' : ''), 'data-id': i.id, title: ready ? `${i.name} (ready to start)` : i.name,
       onclick: () => select(i.id),
       onmouseenter: () => highlightIssue(i.id, true), onmouseleave: () => highlightIssue(i.id, false),
     },
-      h('span', { class: 'issue-head' }, h('span', { class: 'issue-key' }, i.id.replace(/^issue:/, '').toUpperCase()), h('span', { class: 'issue-state' }, i.state || '—')),
+      h('span', { class: 'issue-head' }, h('span', { class: 'issue-key' }, i.id.replace(/^issue:/, '').toUpperCase()), h('span', { class: 'issue-state' }, ready ? '● ' : null, i.state || '—')),
       h('span', { class: 'issue-title' }, i.name.replace(/^[A-Z]+-\d+:?\s*/, '')));
     if (place) { const [x, y] = place; el.style.left = x + 'px'; el.style.top = y + 'px'; }
     if (UI.sel === i.id) el.classList.add('selected');
@@ -1512,7 +1537,7 @@ function renderIssues() {
   const canvasEl = h('div', { class: 'issue-graph', style: { width: width + 'px', height: height + 'px' } }, svg, ...graphIds.map((id) => card(byId.get(id), pos(id))));
   const closedCount = D.issues.length - D.issues.filter((i) => issueKind(i.state) !== 'closed').length;
   const toolbar = h('div', { class: 'issue-toolbar' },
-    h('span', { class: 'muted small' }, `${shown.length} issues · ${edges.length} dependencies · arrows point from blocker to blocked`),
+    h('span', { class: 'muted small' }, `${shown.length} issues · ${edges.length} dependencies · arrows point from blocker to blocked · `, h('span', { class: 'ready-key' }, `● ${D.issues.filter((i) => kindOf.get(i.id) === 'todo' && !waiting.has(i.id)).length} ready to start`)),
     closedCount ? h('label', { class: 'small' }, h('input', { type: 'checkbox', checked: UI.showDone, onchange: (ev) => { UI.showDone = ev.target.checked; renderIssues(); } }), ` Show done (${closedCount})`) : null);
   const out = [toolbar];
   if (graphIds.length) out.push(canvasEl);

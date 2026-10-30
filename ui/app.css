@@ -471,3 +471,13 @@ body.resizing { cursor: col-resize; user-select: none; }
 .rel .link.with-icon { min-width: 0; }
 .rel .link.with-icon span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rel .verb, .rel .when { flex: none; }
+
+.progress { margin: 14px 0 6px; }
+.progress .bar-track { display: flex; height: 6px; border-radius: 999px; overflow: hidden; background: var(--contour); }
+.progress .seg.closed { background: var(--trail); }
+.progress .seg.active { background: var(--lichen); }
+.progress p { margin: 6px 0 0; }
+.progress strong { color: var(--granite); font-weight: 600; }
+.issue-card.ready { border-left-color: var(--trail); }
+.issue-card.ready .issue-state { color: var(--trail); }
+.ready-key { color: var(--trail); }
