@@ -388,3 +388,54 @@ fn narrows_the_map_to_a_project() {
         "{recent:?}"
     );
 }
+
+#[test]
+fn lists_a_projects_issues_with_their_dependencies() {
+    let ui = start();
+    let p = ui.port;
+    let tok = token(p);
+    let body = json!({
+        "entities": [
+            {"id": "project:a", "name": "Alpha", "type": "project"},
+            {"id": "issue:a-1", "name": "A-1: first", "type": "issue", "summary": "Done · first",
+             "aliases": ["https://tracker.example/A-1"]},
+            {"id": "issue:a-2", "name": "A-2: second", "type": "issue", "summary": "In Progress"},
+            {"id": "issue:b-1", "name": "B-1: elsewhere", "type": "issue", "summary": "Todo"}
+        ],
+        "relations": [
+            {"from": "issue:a-1", "rel": "part_of", "to": "project:a"},
+            {"from": "issue:a-2", "rel": "part_of", "to": "project:a"},
+            {"from": "issue:a-1", "rel": "blocks", "to": "issue:a-2"},
+            // an edge to an issue outside the project is not part of this view
+            {"from": "issue:a-2", "rel": "blocks", "to": "issue:b-1"}
+        ]
+    })
+    .to_string();
+    let r = http(
+        p,
+        "POST",
+        "/api/tool/remember",
+        &[
+            ("Content-Type", "application/json"),
+            ("X-Cairn-Token", &tok),
+        ],
+        &body,
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    let v = http(p, "GET", "/api/issues?project=project:a", &[], "").json();
+    let issues = v["issues"].as_array().unwrap();
+    assert_eq!(issues.len(), 2, "{v}");
+    assert_eq!(issues[0]["id"], "issue:a-1");
+    assert_eq!(issues[0]["state"], "Done");
+    assert_eq!(issues[0]["url"], "https://tracker.example/a-1");
+    assert_eq!(issues[1]["state"], "In Progress");
+    assert_eq!(
+        v["blocks"],
+        json!([{"src": "issue:a-1", "dst": "issue:a-2"}])
+    );
+    assert_eq!(
+        http(p, "GET", "/api/issues?project=project:nope", &[], "").status,
+        422
+    );
+}

@@ -121,7 +121,7 @@ pub fn run(
         }
     });
 
-    on_ready(&format!("http://127.0.0.1:{port}/"));
+    on_ready(&format!("http://cairn.localhost:{port}/"));
     for (req, reply) in rx {
         let resp = handle(&mut store, &mut state, &req);
         let _ = reply.send(resp);
@@ -219,6 +219,8 @@ fn check_origin(req: &Request, port: u16) -> std::result::Result<(), Response> {
         format!("127.0.0.1:{port}"),
         format!("localhost:{port}"),
         format!("[::1]:{port}"),
+        // *.localhost always resolves to loopback (RFC 6761), so it can't be rebound.
+        format!("cairn.localhost:{port}"),
     ];
     let host = req
         .headers
@@ -302,6 +304,7 @@ pub fn handle(store: &mut Store, st: &mut UiState, req: &Request) -> Response {
         ("GET", "/api/search") => search_api(store, &req.query),
         ("GET", "/api/overview") => overview(store, &req.query),
         ("GET", "/api/projects") => projects(store),
+        ("GET", "/api/issues") => issues(store, &req.query),
         ("POST", p) if p.starts_with("/api/tool/") => {
             return tool(store, st, req, &p["/api/tool/".len()..]);
         }
@@ -823,6 +826,65 @@ fn search_api(store: &Store, q: &HashMap<String, String>) -> Result<Value> {
     Ok(json!({"results": results, "notes": hits.notes, "suggestions": hits.suggestions}))
 }
 
+/// Entity type for tracker issues (Linear, Jira…), linked `part_of` their project.
+pub const ISSUE_TYPE: &str = "issue";
+
+/// A project's issues and the `blocks` edges between them, for the dependency view.
+/// An issue's state is the first ` · ` part of its summary, like pull requests.
+fn issues(store: &Store, q: &HashMap<String, String>) -> Result<Value> {
+    let raw = q.get("project").map(|p| p.trim()).unwrap_or("");
+    let project = store
+        .resolve(raw)?
+        .ok_or_else(|| format!("unknown project `{raw}`"))?;
+    let conn = &store.conn;
+    let mut url = conn.prepare_cached(
+        "SELECT alias FROM aliases WHERE node_id = ?1 AND alias LIKE 'http%' LIMIT 1",
+    )?;
+    let mut list = Vec::new();
+    let mut ids = HashSet::new();
+    let rows: Vec<(String, String, Option<String>)> = conn
+        .prepare_cached(
+            "SELECT n.id, n.name, n.summary FROM nodes n JOIN edges e ON e.src = n.id
+             WHERE n.type = ?1 AND e.rel = 'part_of' AND e.dst = ?2 AND e.valid_to IS NULL
+             ORDER BY n.id",
+        )?
+        .query_map([ISSUE_TYPE, project.as_str()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    for (id, name, summary) in rows {
+        let state = summary
+            .as_deref()
+            .map(|s| s.split(" · ").next().unwrap_or(s).trim().to_string());
+        let link: Option<String> = url.query_row([&id], |r| r.get(0)).optional()?;
+        list.push(json!({"id": id, "name": name, "state": state, "summary": summary, "url": link}));
+        ids.insert(id);
+    }
+    let mut blocks = Vec::new();
+    let mut parents = Vec::new();
+    let mut stmt = conn.prepare_cached(
+        "SELECT src, rel, dst FROM edges WHERE rel IN ('blocks', 'subtask_of') AND valid_to IS NULL",
+    )?;
+    for row in stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })? {
+        let (src, rel, dst) = row?;
+        if ids.contains(&src) && ids.contains(&dst) {
+            let e = json!({"src": src, "dst": dst});
+            if rel == "blocks" {
+                blocks.push(e)
+            } else {
+                parents.push(e)
+            }
+        }
+    }
+    Ok(json!({"project": project, "issues": list, "blocks": blocks, "parents": parents}))
+}
+
 fn overview(store: &Store, q: &HashMap<String, String>) -> Result<Value> {
     let conn = &store.conn;
     let scope: Option<HashSet<String>> = project_scope(store, q)?.map(|v| v.into_iter().collect());
@@ -892,6 +954,7 @@ mod tests {
         let ok = req("GET", "/", &[("host", "127.0.0.1:7878")]);
         assert!(check_origin(&ok, 7878).is_ok());
         assert!(check_origin(&req("GET", "/", &[("host", "localhost:7878")]), 7878).is_ok());
+        assert!(check_origin(&req("GET", "/", &[("host", "cairn.localhost:7878")]), 7878).is_ok());
         assert!(
             check_origin(&req("GET", "/", &[("host", "evil.example:7878")]), 7878).is_err(),
             "DNS rebinding"

@@ -94,7 +94,7 @@ Nothing waits for the model:
 ## See and edit the graph
 
 ```bash
-cairn ui            # http://127.0.0.1:7878, from inside the project
+cairn ui            # http://cairn.localhost:7878, from inside the project
 cairn ui --open     # and open the browser
 ```
 

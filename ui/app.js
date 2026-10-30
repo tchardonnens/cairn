@@ -137,6 +137,9 @@ const UI = {
   sections: {},       // open/closed state of collapsible panel sections
   projects: null,     // project entities the map can be narrowed to
   project: readSaved('cairn.project') || '', // chosen project id, '' for the whole map
+  tab: readSaved('cairn.tab') || 'map', // 'map' or 'issues' (issues only with a project chosen)
+  issues: null,       // /api/issues for the chosen project
+  showDone: false,
 };
 
 const canvas = $('#graph');
@@ -871,6 +874,7 @@ function renderPanel() {
 /** Narrow the map to one project's entities ('' = whole map). */
 function setProject(id, reload = true) {
   UI.project = id;
+  UI.issues = null;
   try { localStorage.setItem('cairn.project', id); } catch { /* storage unavailable */ }
   if (!reload) return;
   UI.focus = null; $('#focus').hidden = true;
@@ -1250,6 +1254,151 @@ async function refresh() {
   const [ov] = await Promise.all([api('/api/overview' + ovq).catch(() => null), refreshCore()]);
   overviewData = ov;
   if (!UI.sel && !UI.search) renderPanel();
+  await loadIssues();
+}
+
+
+// ------------------------------------------------------------------ issues
+
+const CLOSED = /^(done|completed?|canceled|cancelled|duplicate|won'?t do|merged|closed)$/i;
+const ACTIVE = /^(in progress|started|in review)$/i;
+function issueKind(state) {
+  if (!state) return 'todo';
+  return CLOSED.test(state) ? 'closed' : ACTIVE.test(state) ? 'active' : 'todo';
+}
+
+async function loadIssues() {
+  const cur = currentProject();
+  if (!cur || cur.none) { UI.issues = null; renderTabs(); return; }
+  try { UI.issues = await api('/api/issues?project=' + encodeURIComponent(cur.id)); } catch { UI.issues = null; }
+  renderTabs();
+}
+
+function setTab(tab) {
+  UI.tab = tab;
+  try { localStorage.setItem('cairn.tab', tab); } catch { /* storage unavailable */ }
+  renderTabs();
+}
+
+function renderTabs() {
+  const has = !!(UI.issues && UI.issues.issues.length);
+  const tab = has ? UI.tab : 'map';
+  $('#tabs').hidden = !has;
+  $('#tabMap').setAttribute('aria-selected', String(tab === 'map'));
+  $('#tabIssues').setAttribute('aria-selected', String(tab === 'issues'));
+  $('#tabIssues').textContent = has ? `Issues (${UI.issues.issues.filter((i) => issueKind(i.state) !== 'closed').length} open)` : 'Issues';
+  $('#issues').hidden = tab !== 'issues';
+  if (tab === 'issues') renderIssues();
+}
+$('#tabMap').onclick = () => setTab('map');
+$('#tabIssues').onclick = () => setTab('issues');
+
+/**
+ * Layer issues by their longest chain of blockers, so every `blocks` arrow points
+ * right. Returns Map id -> layer. A cycle (a data error) stops growing after N passes.
+ */
+function issueLayers(ids, edges) {
+  const layer = new Map(ids.map((id) => [id, 0]));
+  for (let pass = 0; pass < ids.length; pass++) {
+    let changed = false;
+    for (const e of edges) {
+      const want = layer.get(e.src) + 1;
+      if (want > layer.get(e.dst)) { layer.set(e.dst, want); changed = true; }
+    }
+    if (!changed) break;
+  }
+  return layer;
+}
+
+const CARD_W = 230, CARD_H = 76, GAP_X = 70, GAP_Y = 14, PAD = 20;
+
+function renderIssues() {
+  const el = $('#issues');
+  const D = UI.issues;
+  if (!D) { el.replaceChildren(); return; }
+  const shown = D.issues.filter((i) => UI.showDone || issueKind(i.state) !== 'closed');
+  const byId = new Map(shown.map((i) => [i.id, i]));
+  const edges = D.blocks.filter((e) => byId.has(e.src) && byId.has(e.dst));
+  const linked = new Set(edges.flatMap((e) => [e.src, e.dst]));
+  const graphIds = shown.filter((i) => linked.has(i.id)).map((i) => i.id);
+  const loose = shown.filter((i) => !linked.has(i.id));
+
+  // Columns by layer; order each column by the mean row of its blockers to cut crossings.
+  const layer = issueLayers(graphIds, edges);
+  const cols = [];
+  for (const id of graphIds) (cols[layer.get(id)] ||= []).push(id);
+  const row = new Map();
+  const preds = new Map(graphIds.map((id) => [id, []]));
+  for (const e of edges) preds.get(e.dst).push(e.src);
+  cols.forEach((col, x) => {
+    if (x > 0) {
+      const key = (id) => { const p = preds.get(id).map((q) => row.get(q)).filter((v) => v != null); return p.length ? p.reduce((a, b) => a + b, 0) / p.length : 1e9; };
+      col.sort((a, b) => key(a) - key(b) || a.localeCompare(b));
+    }
+    col.forEach((id, y) => row.set(id, y));
+  });
+  const pos = (id) => [PAD + layer.get(id) * (CARD_W + GAP_X), PAD + row.get(id) * (CARD_H + GAP_Y)];
+  const width = PAD * 2 + cols.length * (CARD_W + GAP_X) - GAP_X;
+  const height = PAD * 2 + Math.max(0, ...cols.map((c) => c.length)) * (CARD_H + GAP_Y) - GAP_Y;
+
+  const NS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(NS, 'svg');
+  svg.setAttribute('class', 'issue-edges');
+  svg.setAttribute('width', width);
+  svg.setAttribute('height', height);
+  const defs = document.createElementNS(NS, 'defs');
+  const marker = document.createElementNS(NS, 'marker');
+  for (const [k, v] of Object.entries({ id: 'arrow', viewBox: '0 0 10 10', refX: '9', refY: '5', markerWidth: '7', markerHeight: '7', orient: 'auto' })) marker.setAttribute(k, v);
+  const tip = document.createElementNS(NS, 'path');
+  tip.setAttribute('d', 'M0 0L10 5L0 10z');
+  marker.append(tip); defs.append(marker); svg.append(defs);
+  for (const e of edges) {
+    const [x1, y1] = pos(e.src), [x2, y2] = pos(e.dst);
+    const sx = x1 + CARD_W, sy = y1 + CARD_H / 2, tx = x2, ty = y2 + CARD_H / 2, mx = (sx + tx) / 2;
+    const path = document.createElementNS(NS, 'path');
+    path.setAttribute('d', `M${sx} ${sy}C${mx} ${sy} ${mx} ${ty} ${tx - 2} ${ty}`);
+    path.setAttribute('marker-end', 'url(#arrow)');
+    path.dataset.src = e.src; path.dataset.dst = e.dst;
+    svg.append(path);
+  }
+
+  const card = (i, place) => {
+    const kind = issueKind(i.state);
+    const el = h('button', {
+      type: 'button', class: 'issue-card ' + kind, 'data-id': i.id, title: i.name,
+      onclick: () => select(i.id),
+      onmouseenter: () => highlightIssue(i.id, true), onmouseleave: () => highlightIssue(i.id, false),
+    },
+      h('span', { class: 'issue-head' }, h('span', { class: 'issue-key' }, i.id.replace(/^issue:/, '').toUpperCase()), h('span', { class: 'issue-state' }, i.state || '—')),
+      h('span', { class: 'issue-title' }, i.name.replace(/^[A-Z]+-\d+:?\s*/, '')));
+    if (place) { const [x, y] = place; el.style.left = x + 'px'; el.style.top = y + 'px'; }
+    if (UI.sel === i.id) el.classList.add('selected');
+    return el;
+  };
+
+  const canvasEl = h('div', { class: 'issue-graph', style: { width: width + 'px', height: height + 'px' } }, svg, ...graphIds.map((id) => card(byId.get(id), pos(id))));
+  const closedCount = D.issues.length - D.issues.filter((i) => issueKind(i.state) !== 'closed').length;
+  const toolbar = h('div', { class: 'issue-toolbar' },
+    h('span', { class: 'muted small' }, `${shown.length} issues · ${edges.length} dependencies · arrows point from blocker to blocked`),
+    closedCount ? h('label', { class: 'small' }, h('input', { type: 'checkbox', checked: UI.showDone, onchange: (ev) => { UI.showDone = ev.target.checked; renderIssues(); } }), ` Show done (${closedCount})`) : null);
+  const out = [toolbar];
+  if (graphIds.length) out.push(canvasEl);
+  if (loose.length) out.push(h('h3', { class: 'issue-loose-title' }, 'No dependencies', h('span', { class: 'n' }, loose.length)), h('div', { class: 'issue-loose' }, ...loose.map((i) => card(i))));
+  if (!shown.length) out.push(h('p', { class: 'muted' }, 'No open issues.'));
+  el.replaceChildren(...out);
+}
+
+/** Hovering a card lights up its direct blockers and what it blocks. */
+function highlightIssue(id, on) {
+  const el = $('#issues');
+  el.classList.toggle('hovering', on);
+  for (const p of el.querySelectorAll('.issue-edges path[data-src]')) {
+    const hit = on && (p.dataset.src === id || p.dataset.dst === id);
+    p.classList.toggle('hot', hit);
+    if (hit) for (const end of [p.dataset.src, p.dataset.dst]) el.querySelector(`.issue-card[data-id="${CSS.escape(end)}"]`)?.classList.add('near');
+  }
+  if (!on) for (const c of el.querySelectorAll('.issue-card.near')) c.classList.remove('near');
+  else el.querySelector(`.issue-card[data-id="${CSS.escape(id)}"]`)?.classList.add('near');
 }
 
 // ------------------------------------------------------------------ search box
