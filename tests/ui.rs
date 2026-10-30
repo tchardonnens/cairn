@@ -439,3 +439,52 @@ fn lists_a_projects_issues_with_their_dependencies() {
         422
     );
 }
+
+#[test]
+fn my_view_is_me_my_team_and_what_it_works_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cairn"))
+        .args(["ui", "--port", "0"])
+        .env("CAIRN_DB", tmp.path().join("g.db"))
+        .env("CAIRN_PROJECT_DIR", tmp.path())
+        .env("CAIRN_EMBED", "off")
+        .env("CAIRN_ME", "Ada Lovelace")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let p: u16 = line.trim().rsplit(':').next().unwrap().trim_end_matches('/').parse().unwrap();
+    let ui = Ui { child, port: p, _tmp: tmp };
+    let tok = token(ui.port);
+    let body = json!({
+        "entities": [
+            {"id": "person:ada-lovelace", "name": "Ada Lovelace", "type": "person"},
+            {"id": "team:core", "name": "Core", "type": "team"},
+            {"id": "project:mig", "name": "Migration", "type": "project"},
+            {"id": "project:other", "name": "Other", "type": "project"}
+        ],
+        "relations": [
+            {"from": "person:ada-lovelace", "rel": "member_of", "to": "team:core"},
+            {"from": "team:core", "rel": "owns", "to": "svc:api"},
+            {"from": "team:core", "rel": "works_on", "to": "project:mig"},
+            {"from": "issue:m-1", "rel": "part_of", "to": "project:mig"},
+            // two hops from the team: out
+            {"from": "svc:api", "rel": "calls", "to": "svc:far"},
+            {"from": "svc:b", "rel": "part_of", "to": "project:other"}
+        ]
+    })
+    .to_string();
+    let r = http(p, "POST", "/api/tool/remember", &[("Content-Type", "application/json"), ("X-Cairn-Token", &tok)], &body);
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    let list = http(p, "GET", "/api/projects", &[], "").json();
+    assert_eq!(list["me"]["id"], "person:ada-lovelace", "{list}");
+    assert_eq!(list["me"]["teams"][0]["name"], "Core");
+    let g = http(p, "GET", &format!("/api/graph?project={}", list["mine"].as_str().unwrap()), &[], "").json();
+    let mut ids: Vec<&str> = g["nodes"].as_array().unwrap().iter().map(|n| n["id"].as_str().unwrap()).collect();
+    ids.sort();
+    assert_eq!(ids, ["issue:m-1", "person:ada-lovelace", "project:mig", "svc:api", "team:core"]);
+    assert_eq!(list["me"]["entities"], 5);
+}

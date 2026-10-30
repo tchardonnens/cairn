@@ -136,7 +136,7 @@ const UI = {
   editing: null,      // what form is open in the panel
   sections: {},       // open/closed state of collapsible panel sections
   projects: null,     // project entities the map can be narrowed to
-  project: readSaved('cairn.project') || '', // chosen project id, '' for the whole map
+  project: readSaved('cairn.project'), // chosen project id, '' for the whole map, null until chosen (then: my view)
   tab: readSaved('cairn.tab') || 'map', // 'map' or 'issues' (issues only with a project chosen)
   issues: null,       // /api/issues for the chosen project
   showDone: false,
@@ -157,7 +157,10 @@ async function loadProjects() {
   try { UI.projects = await api('/api/projects'); } catch { UI.projects = null; return; }
   // The chosen project was renamed away or forgotten: back to the whole map.
   const P = UI.projects;
-  if (UI.project && !(UI.project === P.none ? P.unassigned > 0 : P.projects.some((p) => p.id === UI.project))) setProject('', false);
+  // Never chose a view: start on mine when cairn knows who you are.
+  if (UI.project == null) UI.project = P.me ? P.mine : '';
+  const known = UI.project === P.none ? P.unassigned > 0 : UI.project === P.mine ? !!P.me : P.projects.some((p) => p.id === UI.project);
+  if (UI.project && !known) setProject('', false);
 }
 
 async function loadGraph() {
@@ -254,7 +257,8 @@ function setGraph(data) {
   const fresh = [];
   // Watching a project on a fresh map: start it at the centre with its links in a ring
   // around it, so the layout settles into a star instead of drifting to one side.
-  const hub = old.size === 0 && UI.project && !UI.focus ? G.byId.get(UI.project) : null;
+  const hubId = UI.projects && UI.project === UI.projects.mine && UI.projects.me ? UI.projects.me.id : UI.project;
+  const hub = old.size === 0 && UI.project && !UI.focus ? G.byId.get(hubId) : null;
   if (hub) {
     const ring = nodes.filter((n) => n !== hub);
     hub.x = 0; hub.y = 0;
@@ -898,14 +902,17 @@ function currentProject() {
   const P = UI.projects;
   if (!P || !UI.project) return null;
   if (UI.project === P.none) return { id: P.none, name: 'Not in a project', entities: P.unassigned, none: true };
+  if (UI.project === P.mine && P.me) return { id: P.mine, name: 'My team', entities: P.me.entities, mine: true, me: P.me };
   return P.projects.find((p) => p.id === UI.project) || null;
 }
 
 /** Project switcher at the top of the sidebar, once the graph has project entities. */
 function projectPicker() {
   const P = UI.projects;
-  if (!P || !P.projects.length) return null;
-  const opts = [h('option', { value: '', selected: !UI.project }, 'All projects')];
+  if (!P || (!P.projects.length && !P.me)) return null;
+  const opts = [];
+  if (P.me) opts.push(h('option', { value: P.mine, selected: UI.project === P.mine }, `My team (${P.me.entities})`));
+  opts.push(h('option', { value: '', selected: !UI.project }, 'All projects'));
   for (const p of P.projects) opts.push(h('option', { value: p.id, selected: UI.project === p.id }, `${p.name} (${p.entities})`));
   if (P.unassigned > 0) opts.push(h('option', { value: P.none, selected: UI.project === P.none }, `Not in a project (${P.unassigned})`));
   const sel = h('select', { id: 'projectSelect' }, ...opts);
@@ -1188,10 +1195,19 @@ function overviewView() {
   const cur = currentProject();
   if (cur) {
     out.push(h('h2', null, cur.name));
-    out.push(h('p', { class: 'muted small' }, cur.none
+    if (cur.mine) {
+      const teams = cur.me.teams.map((t) => t.name).join(', ');
+      out.push(h('p', { class: 'muted small' }, teams
+        ? `${cur.me.name}, ${teams}, and the projects and services they're linked to.`
+        : `${cur.me.name} and what they're linked to. Link them to a team (member_of) to see the team's projects and services here.`));
+      out.push(h('div', { class: 'actions' },
+        h('button', { type: 'button', class: 'btn', onclick: () => select(cur.me.id) }, 'Open my profile'),
+        ...cur.me.teams.map((t) => h('button', { type: 'button', class: 'btn', onclick: () => select(t.id) }, `Open ${t.name}`)),
+        h('button', { type: 'button', class: 'btn', onclick: () => setProject('') }, 'Show all projects')));
+    } else out.push(h('p', { class: 'muted small' }, cur.none
       ? `${plural(cur.entities, 'entity', 'entities')} linked to no project.`
       : `The project and the ${plural(cur.entities - 1, 'entity', 'entities')} directly linked to it.`));
-    if (!cur.none) out.push(h('div', { class: 'actions' },
+    if (!cur.none && !cur.mine) out.push(h('div', { class: 'actions' },
       h('button', { type: 'button', class: 'btn', onclick: () => select(cur.id) }, 'Open project entity'),
       h('button', { type: 'button', class: 'btn', onclick: () => setProject('') }, 'Show all projects')));
   } else {
@@ -1258,6 +1274,7 @@ function pullRequests(prs) {
 let overviewData = null;
 /** Full refresh, after edits and live changes: everything, plus the overview lists. */
 async function refresh() {
+  if (UI.project == null) await loadProjects(); // the default view depends on who you are
   const ovq = UI.project ? '?project=' + encodeURIComponent(UI.project) : '';
   const [ov] = await Promise.all([api('/api/overview' + ovq).catch(() => null), refreshCore()]);
   overviewData = ov;
@@ -1277,7 +1294,7 @@ function issueKind(state) {
 
 async function loadIssues() {
   const cur = currentProject();
-  if (!cur || cur.none) { UI.issues = null; renderTabs(); return; }
+  if (!cur || cur.none || cur.mine) { UI.issues = null; renderTabs(); return; }
   try { UI.issues = await api('/api/issues?project=' + encodeURIComponent(cur.id)); } catch { UI.issues = null; }
   renderTabs();
 }

@@ -605,13 +605,126 @@ fn projects(store: &Store) -> Result<Value> {
     } else {
         total as usize - t.owners.len()
     };
-    Ok(json!({"projects": list, "unassigned": unassigned, "none": NO_PROJECT}))
+    let me = match me(store)? {
+        None => Value::Null,
+        Some(id) => {
+            let (scope, teams) = my_scope(store, &id)?;
+            let name = |id: &str| -> Result<String> {
+                Ok(store
+                    .conn
+                    .prepare_cached("SELECT name FROM nodes WHERE id = ?1")?
+                    .query_row([id], |r| r.get(0))?)
+            };
+            let teams: Vec<Value> = teams
+                .iter()
+                .map(|t| Ok(json!({"id": t, "name": name(t)?})))
+                .collect::<Result<_>>()?;
+            json!({"id": id, "name": name(&id)?, "teams": teams, "entities": scope.len()})
+        }
+    };
+    Ok(json!({"projects": list, "unassigned": unassigned, "none": NO_PROJECT, "me": me, "mine": MINE}))
+}
+
+// ---------------------------------------------------------------- profile
+
+/// `project=` value meaning "my view": me, my teams and what they work on.
+const MINE: &str = "@me";
+/// Entity types that stand for a team a person belongs to.
+const TEAM_TYPES: &[&str] = &["team", "squad", "group"];
+
+/// The person entity for whoever runs cairn: `$CAIRN_ME` (an id, name or alias),
+/// else the project's git `user.name`, then `user.email`, matched to a person.
+fn me(store: &Store) -> Result<Option<String>> {
+    let names: Vec<String> = match std::env::var("CAIRN_ME").ok().filter(|v| !v.trim().is_empty()) {
+        Some(v) => vec![v],
+        None => ["user.name", "user.email"]
+            .iter()
+            .filter_map(|k| crate::git::git(&store.root, &["config", k]))
+            .collect(),
+    };
+    let ty = |id: &str| -> Result<Option<String>> {
+        Ok(store
+            .conn
+            .prepare_cached("SELECT lower(type) FROM nodes WHERE id = ?1")?
+            .query_row([id], |r| r.get(0))
+            .optional()?)
+    };
+    for name in names.iter().filter(|n| !n.is_empty()) {
+        for r in [format!("person:{name}"), name.clone()] {
+            if let Some(id) = store.resolve(&r)?
+                && ty(&id)?.as_deref() == Some("person")
+            {
+                return Ok(Some(id));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Current neighbours of an entity, with their types.
+fn links(store: &Store, id: &str) -> Result<Vec<(String, String)>> {
+    Ok(store
+        .conn
+        .prepare_cached(
+            "SELECT n.id, lower(n.type) FROM nodes n JOIN (
+               SELECT dst AS o FROM edges WHERE src = ?1 AND valid_to IS NULL
+               UNION SELECT src FROM edges WHERE dst = ?1 AND valid_to IS NULL) x ON x.o = n.id
+             ORDER BY n.id",
+        )?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<_, _>>()?)
+}
+
+/// My view: me, my teams, the projects either of us is linked to, and everything
+/// directly linked to those teams and projects (a team's services, a project's
+/// people and work). Most relevant first. Returns `(scope, teams)`.
+fn my_scope(store: &Store, me: &str) -> Result<(Vec<String>, Vec<String>)> {
+    let mine = links(store, me)?;
+    let teams: Vec<String> = mine
+        .iter()
+        .filter(|(_, t)| TEAM_TYPES.contains(&t.as_str()))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut hubs = teams.clone();
+    let mut around = mine;
+    for t in &teams {
+        around.extend(links(store, t)?);
+    }
+    hubs.extend(
+        around
+            .iter()
+            .filter(|(_, t)| PROJECT_TYPES.contains(&t.as_str()))
+            .map(|(id, _)| id.clone()),
+    );
+    let mut order = vec![me.to_string()];
+    let mut seen: HashSet<String> = order.iter().cloned().collect();
+    let mut add = |id: &String, order: &mut Vec<String>| {
+        if seen.insert(id.clone()) {
+            order.push(id.clone());
+        }
+    };
+    for h in &hubs {
+        add(h, &mut order);
+    }
+    for (id, _) in &around {
+        add(id, &mut order);
+    }
+    for h in hubs.iter().filter(|h| !teams.contains(h)) {
+        for (id, _) in links(store, h)? {
+            add(&id, &mut order);
+        }
+    }
+    Ok((order, teams))
 }
 
 /// The `project=` scope of a request, as a set, if one was asked for.
 fn project_scope(store: &Store, q: &HashMap<String, String>) -> Result<Option<Vec<String>>> {
     match q.get("project").map(|p| p.trim()).filter(|p| !p.is_empty()) {
         None => Ok(None),
+        Some(MINE) => match me(store)? {
+            Some(id) => Ok(Some(my_scope(store, &id)?.0)),
+            None => Err("no profile: no person entity matches you (set CAIRN_ME)".into()),
+        },
         Some(p) => Territories::compute(store)?
             .scope(store, p)?
             .map(Some)
