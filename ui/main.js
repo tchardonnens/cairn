@@ -1,6 +1,6 @@
 import { $, UI, canvas, darkScheme, readSaved, readTheme } from './core.js';
 import { poll } from './data.js';
-import { drag, fit, frame, resize } from './map.js';
+import { fit, frame, resize } from './map.js';
 import { clearSearch, refresh, renderLegend, renderPanel, runSearch, select } from './panel.js';
 import { setTab } from './today.js';
 
