@@ -1,19 +1,13 @@
 #!/bin/sh
 # Launcher used by the plugin's MCP server and hooks.
-# Finds the cairn binary; if none exists yet, builds it once in the background
-# (into the plugin's persistent data dir) and lets the session continue.
+# Finds the cairn binary; if none exists yet, or it is from another plugin version,
+# builds it in the background (into the plugin's persistent data dir) and lets the session continue.
 
 # Claude Code sets CLAUDE_PLUGIN_*, Codex sets PLUGIN_* (and CLAUDE_PLUGIN_* for hooks).
 ROOT="${CLAUDE_PLUGIN_ROOT:-${PLUGIN_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}}"
 DATA="${CLAUDE_PLUGIN_DATA:-${PLUGIN_DATA:-$HOME/.local/share/cairn}}"
 
-for c in "$CAIRN_BIN" "$DATA/bin/cairn" "$ROOT/target/release/cairn" "$(command -v cairn 2>/dev/null)"; do
-  if [ -n "$c" ] && [ -x "$c" ] && [ "$c" != "$0" ]; then
-    exec "$c" "$@"
-  fi
-done
-
-# No binary yet: build it once, in the background, into the plugin's data dir.
+# Build the binary in the background, into the plugin's data dir.
 #
 # The build runs in its own session. Hosts kill the server's whole process group
 # when the server exits (which it does right below), and the build must outlive that.
@@ -45,6 +39,25 @@ start_build() {
   fi
   echo $! >"$LOCK/pid"
 }
+
+# The version this plugin ships. A binary reporting another one is left over from an
+# earlier install: run it this time, and rebuild in the background for the next session.
+WANT=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" 2>/dev/null | head -n 1)
+
+# $HOME/.local/share/cairn is also checked: hosts may move PLUGIN_DATA (Codex did), orphaning an existing build.
+# CAIRN_BIN and a dev build in the plugin dir are used as they are.
+for c in "$CAIRN_BIN" "$DATA/bin/cairn" "$ROOT/target/release/cairn" "$(command -v cairn 2>/dev/null)" "$HOME/.local/share/cairn/bin/cairn"; do
+  if [ -n "$c" ] && [ -x "$c" ] && [ "$c" != "$0" ]; then
+    if [ -n "$WANT" ] && [ "$c" != "$CAIRN_BIN" ] && [ "$c" != "$ROOT/target/release/cairn" ] &&
+      [ "$("$c" version 2>/dev/null)" != "cairn $WANT" ] && command -v cargo >/dev/null 2>&1 &&
+      [ "$(cat "$DATA/build.tried" 2>/dev/null)" != "$WANT" ]; then
+      # Tried once per version, so a failing build isn't restarted by every hook.
+      mkdir -p "$DATA"
+      start_build && echo "$WANT" >"$DATA/build.tried"
+    fi
+    exec "$c" "$@"
+  fi
+done
 
 # Hooks must never break the session, so they exit 0 quietly.
 if command -v cargo >/dev/null 2>&1; then
