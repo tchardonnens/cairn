@@ -69,8 +69,7 @@ document.addEventListener('keydown', (ev) => {
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
   if (ev.key === '/' && !typing) { ev.preventDefault(); input.focus(); input.select(); }
   else if (ev.key === 'Escape') {
-    if (UI.editing) { UI.editing = null; renderPanel(); }
-    else if (UI.sel) { select(null); }
+    if (UI.sel) { select(null); }
     else if (UI.search) { clearSearch(); input.blur(); }
   }
 });

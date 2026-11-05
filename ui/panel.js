@@ -1,4 +1,4 @@
-import { $, G, UI, ago, api, h, plural, postAction, relText, toast, tool } from './core.js';
+import { $, G, UI, ago, api, h, plural, postAction, relText, toast } from './core.js';
 import { loadGraph, loadNode, loadProjects, refreshCore } from './data.js';
 import { ICONS, centerOn, displayName, fit, iconEl } from './map.js';
 import { loadTimeline, workProgress } from './today.js';
@@ -17,7 +17,6 @@ export async function act(fn, done) {
 
 export async function select(id) {
   UI.sel = id;
-  UI.editing = null;
   if (id && !G.byId.has(id)) { UI.keep.add(id); await loadGraph(); }
   await loadNode();
   renderPanel();
@@ -266,28 +265,8 @@ export function collapsible(key, heading, ...body) {
 }
 
 /** A button that asks for a second click before doing something destructive. */
-export function armed(label, confirmLabel, fn, cls = 'btn danger') {
-  const b = h('button', { type: 'button', class: cls }, label);
-  let timer;
-  b.addEventListener('click', () => {
-    if (b.classList.contains('armed')) { clearTimeout(timer); fn(); return; }
-    b.classList.add('armed'); b.textContent = confirmLabel;
-    timer = setTimeout(() => { b.classList.remove('armed'); b.textContent = label; }, 4000);
-  });
-  return b;
-}
 
-export function idsDatalist() {
-  const dl = h('datalist', { id: 'known-ids' });
-  for (const n of G.nodes) dl.append(h('option', { value: n.id }, n.name));
-  return dl;
-}
 
-export function typesDatalist() {
-  const dl = h('datalist', { id: 'known-types' });
-  for (const t of UI.stats ? UI.stats.types : []) dl.append(h('option', { value: t.type }));
-  return dl;
-}
 
 export function entityView(n) {
   const out = [];
@@ -296,10 +275,7 @@ export function entityView(n) {
     : null;
   out.push(back);
 
-  if (UI.editing === 'entity') {
-    out.push(h('h2', null, displayName(n)));
-    out.push(entityForm(n));
-  } else {
+  {
     out.push(h('h2', null, displayName(n)));
     out.push(h('div', { class: 'identity' },
       h('span', { class: 'type' }, iconEl(n.type), n.type),
@@ -315,10 +291,7 @@ export function entityView(n) {
     if (aka.length) out.push(h('p', { class: 'muted small' }, 'Also known as ', aka.join(', ')));
     out.push(h('p', { class: 'muted small' }, `Updated ${ago(n.updated_at)}, first remembered ${ago(n.created_at)}`));
     out.push(h('div', { class: 'actions' },
-      h('button', { type: 'button', class: 'btn primary', onclick: () => { UI.editing = 'entity'; renderPanel(); } }, 'Edit'),
-      h('button', { type: 'button', class: 'btn', onclick: () => act(() => tool('remember', { entities: [{ id: n.id, pinned: !n.pinned }] }), n.pinned ? 'Unpinned' : 'Pinned') }, n.pinned ? 'Unpin' : 'Pin'),
       h('button', { type: 'button', class: 'btn', onclick: () => explore(n.id) }, 'Explore around'),
-      armed('Forget', 'Forget it and its facts?', () => act(async () => { await tool('forget', { entity: n.id }); UI.sel = null; }, 'Forgotten'), 'btn danger quiet'),
     ));
   }
 
@@ -330,7 +303,6 @@ export function entityView(n) {
   const facts = h('ul', { class: 'list' });
   for (const f of n.fact_list) facts.append(factItem(n, f, matched.has(f.id)));
   out.push(facts);
-  out.push(UI.editing === 'fact:new' ? newFactForm(n) : h('button', { type: 'button', class: 'btn', onclick: () => { UI.editing = 'fact:new'; renderPanel(); } }, 'Add fact'));
 
   // Connections
   out.push(h('h3', null, 'Connections', h('span', { class: 'n' }, n.outgoing.length + n.incoming.length)));
@@ -339,19 +311,14 @@ export function entityView(n) {
   for (const r of n.outgoing) {
     rels.append(h('li', { class: 'rel' },
       h('span', { class: 'verb' }, relText(r.rel)), entityButton(r.id, r.name, r.type),
-      r.stale ? h('span', { class: 'stale-note small' }, 'Source changed') : null,
-      h('button', { type: 'button', class: 'x', 'aria-label': `Remove ${relText(r.rel)} ${r.name}`, title: 'Remove connection',
-        onclick: () => act(() => tool('supersede', { relation: { from: n.id, rel: r.rel, to: r.id } }), 'Connection removed') }, '×')));
+      r.stale ? h('span', { class: 'stale-note small' }, 'Source changed') : null));
   }
   for (const r of n.incoming) {
     rels.append(h('li', { class: 'rel' },
       entityButton(r.id, r.name, r.type), h('span', { class: 'verb' }, relText(r.rel), ' this'),
-      r.stale ? h('span', { class: 'stale-note small' }, 'Source changed') : null,
-      h('button', { type: 'button', class: 'x', 'aria-label': `Remove ${r.name} ${relText(r.rel)} this`, title: 'Remove connection',
-        onclick: () => act(() => tool('supersede', { relation: { from: r.id, rel: r.rel, to: n.id } }), 'Connection removed') }, '×')));
+      r.stale ? h('span', { class: 'stale-note small' }, 'Source changed') : null));
   }
   out.push(rels);
-  out.push(UI.editing === 'rel:new' ? newRelForm(n) : h('button', { type: 'button', class: 'btn', onclick: () => { UI.editing = 'rel:new'; renderPanel(); } }, 'Connect to…'));
 
   if (n.history.length) {
     out.push(h('details', { class: 'history' },
@@ -364,99 +331,16 @@ export function entityView(n) {
 
 export function factItem(n, f, isMatch) {
   const li = h('li', { class: 'fact' + (isMatch ? ' matched' : '') });
-  if (UI.editing === 'fact:' + f.id) {
-    const ta = h('textarea', { required: true, 'aria-label': 'Fact' }, f.text);
-    li.append(h('form', {
-      class: 'edit',
-      onsubmit: (ev) => { ev.preventDefault(); UI.editing = null; act(() => tool('supersede', { fact_id: f.id, new_text: ta.value.trim() }), 'Fact updated'); },
-    }, ta, h('p', { class: 'muted small' }, 'The old wording is kept under earlier versions.'),
-      h('div', { class: 'buttons' }, h('button', { class: 'btn primary', type: 'submit' }, 'Save fact'),
-        h('button', { class: 'btn', type: 'button', onclick: () => { UI.editing = null; renderPanel(); } }, 'Cancel'))));
-    setTimeout(() => ta.focus(), 0);
-    return li;
-  }
   li.append(h('p', null, linkify(f.text)));
   li.append(h('div', { class: 'meta' },
     sourceEl(f, n),
-    f.stale ? h('span', { class: 'stale-note' }, 'Source changed since',
-      h('button', { type: 'button', class: 'link small', onclick: () => act(() => tool('confirm', { fact_ids: [f.id] }), 'Marked as still true') }, 'Still true')) : null,
-    h('span', { class: 'tools' },
-      h('button', { type: 'button', class: 'link small', onclick: () => { UI.editing = 'fact:' + f.id; renderPanel(); } }, 'Edit'),
-      h('button', { type: 'button', class: 'link small', onclick: () => act(() => tool('forget', { fact_id: f.id }), 'Fact deleted') }, 'Delete')),
+    f.stale ? h('span', { class: 'stale-note' }, 'Source changed since') : null,
   ));
   return li;
 }
 
-export function newFactForm(n) {
-  const text = h('textarea', { required: true, placeholder: 'A short statement that stands on its own' });
-  const source = h('input', { placeholder: 'src/auth/refresh.rs:40 or a URL' });
-  setTimeout(() => text.focus(), 0);
-  return h('form', {
-    class: 'edit',
-    onsubmit: (ev) => {
-      ev.preventDefault();
-      const obs = { entity: n.id, text: text.value.trim() };
-      if (source.value.trim()) obs.source = source.value.trim();
-      UI.editing = null;
-      act(() => tool('remember', { observations: [obs] }), 'Fact added');
-    },
-  },
-  h('label', null, 'Fact', text),
-  h('label', null, 'Source (optional, lets cairn flag the fact when the file changes)', source),
-  h('div', { class: 'buttons' }, h('button', { class: 'btn primary', type: 'submit' }, 'Add fact'),
-    h('button', { class: 'btn', type: 'button', onclick: () => { UI.editing = null; renderPanel(); } }, 'Cancel')));
-}
 
-export function newRelForm(n) {
-  const rel = h('input', { required: true, placeholder: 'depends on', list: 'known-rels' });
-  const to = h('input', { required: true, placeholder: 'svc:billing', list: 'known-ids' });
-  const rels = h('datalist', { id: 'known-rels' });
-  for (const r of new Set(G.edges.map((e) => e.rel))) rels.append(h('option', { value: relText(r) }));
-  setTimeout(() => rel.focus(), 0);
-  return h('form', {
-    class: 'edit',
-    onsubmit: (ev) => {
-      ev.preventDefault();
-      UI.editing = null;
-      act(() => tool('remember', { relations: [{ from: n.id, rel: rel.value.trim(), to: to.value.trim() }] }), 'Connected');
-    },
-  },
-  h('div', { class: 'row' }, h('label', null, 'Relation', rel), h('label', null, 'To entity', to)),
-  rels, idsDatalist(),
-  h('div', { class: 'buttons' }, h('button', { class: 'btn primary', type: 'submit' }, 'Connect'),
-    h('button', { class: 'btn', type: 'button', onclick: () => { UI.editing = null; renderPanel(); } }, 'Cancel')));
-}
 
-export function entityForm(n) {
-  const isNew = !n;
-  const id = h('input', { required: true, placeholder: 'svc:auth', value: isNew ? '' : n.id, readonly: !isNew });
-  const name = h('input', { placeholder: 'Auth service', value: isNew ? '' : n.name });
-  const type = h('input', { placeholder: 'service', value: isNew ? '' : n.type, list: 'known-types' });
-  const summary = h('textarea', { placeholder: 'One line: what it is' }, isNew ? '' : n.summary || '');
-  const aliases = h('input', { placeholder: 'auth, login service', value: isNew ? '' : n.aliases.filter((a) => a.toLowerCase() !== n.name.toLowerCase()).join(', ') });
-  setTimeout(() => (isNew ? id : name).focus(), 0);
-  return h('form', {
-    class: 'edit',
-    onsubmit: (ev) => {
-      ev.preventDefault();
-      const e = { id: id.value.trim() };
-      if (name.value.trim()) e.name = name.value.trim();
-      if (type.value.trim()) e.type = type.value.trim();
-      e.summary = summary.value.trim();
-      const al = aliases.value.split(',').map((s) => s.trim()).filter(Boolean);
-      if (al.length) e.aliases = al;
-      UI.editing = null;
-      act(async () => { await tool('remember', { entities: [e] }); if (isNew) UI.sel = e.id; }, isNew ? 'Entity added' : 'Entity saved');
-    },
-  },
-  h('label', null, isNew ? 'Id (lowercase, namespaced)' : 'Id', id),
-  h('div', { class: 'row' }, h('label', null, 'Name', name), h('label', null, 'Type', type)),
-  h('label', null, 'Summary', summary),
-  h('label', null, 'Other names, comma separated', aliases),
-  typesDatalist(),
-  h('div', { class: 'buttons' }, h('button', { class: 'btn primary', type: 'submit' }, isNew ? 'Add entity' : 'Save entity'),
-    h('button', { class: 'btn', type: 'button', onclick: () => { UI.editing = null; renderPanel(); } }, 'Cancel')));
-}
 
 /** How a result was found, in words. Every search runs all of these and merges them. */
 export const VIA = {
@@ -517,16 +401,10 @@ export function resultsView(s) {
 export function overviewView() {
   const out = [];
   const s = UI.stats;
-  if (UI.editing === 'entity:new') {
-    out.push(h('h2', null, 'New entity'));
-    out.push(entityForm(null));
-    return out;
-  }
   if (s && s.entities === 0) {
     out.push(h('div', { class: 'empty' },
       h('h2', null, 'Nothing remembered yet'),
-      h('p', { class: 'muted' }, 'Agents add to this map as they work. You can also add the first entity yourself.'),
-      h('button', { type: 'button', class: 'btn primary', onclick: () => { UI.editing = 'entity:new'; renderPanel(); } }, 'Add entity')));
+      h('p', { class: 'muted' }, 'Agents add to this map as they work.')));
     return out;
   }
   const folder = s ? s.project.split(/[\\/]/).filter(Boolean).pop() || s.project : 'Project memory';
@@ -557,13 +435,11 @@ export function overviewView() {
     const why = { loading: 'Meaning search is starting up.', off: 'Meaning search is off; exact and word search work.', failed: 'Meaning search is unavailable: ' + (s.embed.error || '') };
     out.push(h('p', { class: 'note' }, why[s.embed.state] || ''));
   }
-  if (!cur) out.push(h('div', { class: 'actions' },
-    h('button', { type: 'button', class: 'btn', onclick: () => { UI.editing = 'entity:new'; renderPanel(); } }, 'Add entity')));
   if (UI.attention) out.push(...attentionView(UI.attention));
   const ov = UI.overview;
   if (ov && ov.stale.length) {
     out.push(h('h3', null, 'Worth checking', h('span', { class: 'n' }, ov.stale.length)));
-    out.push(h('p', { class: 'muted small' }, 'These facts cite files that changed since they were recorded.'));
+    out.push(h('p', { class: 'muted small' }, 'These facts cite files that changed since they were recorded. Ask an agent to check them.'));
     const ul = h('ul', { class: 'list' });
     for (const f of ov.stale) {
       ul.append(h('li', { class: 'fact' },
@@ -571,8 +447,7 @@ export function overviewView() {
         h('div', { class: 'meta' },
           entityButton(f.entity, f.name),
           sourceEl(f),
-          h('span', { class: 'stale-note' }, 'Source changed since',
-            h('button', { type: 'button', class: 'link small', onclick: () => act(() => tool('confirm', { fact_ids: [f.id] }), 'Marked as still true') }, 'Still true')))));
+          h('span', { class: 'stale-note' }, 'Source changed since'))));
     }
     out.push(ul);
   }

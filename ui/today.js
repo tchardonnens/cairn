@@ -14,7 +14,7 @@ export async function loadTimeline() {
   const [t, f] = await Promise.all([api('/api/timeline' + q).catch(() => null), api('/api/focuses').catch(() => null)]);
   UI.timeline = t; UI.focuses = f;
   renderTabs();
-  if (!UI.sel && !UI.search && !UI.editing) renderPanel(); // the overview shows progress
+  if (!UI.sel && !UI.search) renderPanel(); // the overview shows progress
 }
 
 /**

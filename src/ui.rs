@@ -1,9 +1,10 @@
-//! `cairn ui`: a small local web UI to see and edit the graph.
+//! `cairn ui`: a small local web UI to see the graph. Only agents edit it, through
+//! the MCP tools; the UI can only start, cancel or dismiss agent work.
 //!
 //! One binary, no dependencies: a minimal HTTP/1.1 server on 127.0.0.1 serving an
 //! embedded page and a JSON API. Connection threads only parse and validate
 //! requests; a single worker thread owns the store, so the database is used exactly
-//! as in the MCP server. Edits go through the same tool code agents use.
+//! as in the MCP server.
 //!
 //! Security, since any web page can try to talk to localhost:
 //! - binds to 127.0.0.1 only;
@@ -15,7 +16,6 @@
 
 use crate::db::Result;
 use crate::embed::EmbedState;
-use crate::mcp::call_tool;
 use crate::search::{self, Filter, Mode, OneOrMany, SearchOpts};
 use crate::store::Store;
 use crate::util::percent_decode;
@@ -326,9 +326,6 @@ pub fn handle(store: &mut Store, st: &mut UiState, req: &Request) -> Response {
         ("POST", p) if p.starts_with("/api/action/") => {
             return action(store, st, req, &p["/api/action/".len()..]);
         }
-        ("POST", p) if p.starts_with("/api/tool/") => {
-            return tool(store, st, req, &p["/api/tool/".len()..]);
-        }
         (_, p) if p.starts_with("/api/") || p == "/" => {
             return Response::error(405, "method not allowed");
         }
@@ -353,26 +350,6 @@ fn check_write(st: &UiState, req: &Request) -> std::result::Result<(), Response>
         return Err(Response::error(415, "send application/json"));
     }
     Ok(())
-}
-
-fn tool(store: &mut Store, st: &mut UiState, req: &Request, name: &str) -> Response {
-    if let Err(r) = check_write(st, req) {
-        return r;
-    }
-    if !matches!(name, "remember" | "supersede" | "confirm" | "forget") {
-        return Response::error(404, format!("no tool `{name}`"));
-    }
-    let args: Value = match serde_json::from_slice(&req.body) {
-        Ok(v) => v,
-        Err(e) => return Response::error(400, format!("invalid JSON: {e}")),
-    };
-    match call_tool(store, name, &args) {
-        Ok(text) => {
-            st.writes += 1;
-            Response::json(200, json!({"text": text}))
-        }
-        Err(msg) => Response::error(422, msg),
-    }
 }
 
 /// Attention actions: `run` (start an agent on an item), `dismiss`, `cancel` (a job).
@@ -1412,7 +1389,7 @@ mod tests {
         assert!(check_origin(&req("GET", "/", &[]), 7878).is_err());
         let xo = req(
             "POST",
-            "/api/tool/forget",
+            "/api/action/dismiss",
             &[
                 ("host", "127.0.0.1:7878"),
                 ("origin", "https://evil.example"),
@@ -1421,7 +1398,7 @@ mod tests {
         assert!(check_origin(&xo, 7878).is_err());
         let same = req(
             "POST",
-            "/api/tool/forget",
+            "/api/action/dismiss",
             &[
                 ("host", "127.0.0.1:7878"),
                 ("origin", "http://127.0.0.1:7878"),

@@ -1,5 +1,6 @@
 //! `cairn ui` over real HTTP: pages, JSON API, and the localhost protections.
 
+use cairn::store::Store;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -9,6 +10,19 @@ struct Ui {
     child: Child,
     port: u16,
     _tmp: tempfile::TempDir,
+}
+
+impl Ui {
+    /// Write the way an agent does: the MCP tool code on the same database file.
+    /// The UI itself can't edit the graph.
+    fn agent(&self, tool: &str, args: Value) -> Result<String, String> {
+        let db = self._tmp.path().join("g.db");
+        let mut store = Store::new(
+            cairn::db::open(&db).unwrap(),
+            self._tmp.path().to_path_buf(),
+        );
+        cairn::mcp::call_tool(&mut store, tool, &args)
+    }
 }
 
 impl Drop for Ui {
@@ -141,7 +155,7 @@ fn serves_page_and_assets_with_strict_headers() {
 fn refuses_foreign_hosts_and_unauthenticated_writes() {
     let ui = start();
     let tok = token(ui.port);
-    let body = json!({"entities": [{"id": "svc:x"}]}).to_string();
+    let body = json!({"job": 1}).to_string();
     let p = ui.port;
 
     // DNS rebinding: the request reaches us, but for another name.
@@ -161,7 +175,7 @@ fn refuses_foreign_hosts_and_unauthenticated_writes() {
         http(
             p,
             "POST",
-            "/api/tool/remember",
+            "/api/action/cancel",
             &[("Content-Type", "application/json")],
             &body
         )
@@ -172,7 +186,7 @@ fn refuses_foreign_hosts_and_unauthenticated_writes() {
         http(
             p,
             "POST",
-            "/api/tool/remember",
+            "/api/action/cancel",
             &[
                 ("Content-Type", "application/json"),
                 ("X-Cairn-Token", "0123")
@@ -187,7 +201,7 @@ fn refuses_foreign_hosts_and_unauthenticated_writes() {
         http(
             p,
             "POST",
-            "/api/tool/remember",
+            "/api/action/cancel",
             &[("Content-Type", "text/plain"), ("X-Cairn-Token", &tok)],
             &body
         )
@@ -199,7 +213,7 @@ fn refuses_foreign_hosts_and_unauthenticated_writes() {
         http(
             p,
             "POST",
-            "/api/tool/remember",
+            "/api/action/cancel",
             &[
                 ("Content-Type", "application/json"),
                 ("X-Cairn-Token", &tok),
@@ -211,14 +225,29 @@ fn refuses_foreign_hosts_and_unauthenticated_writes() {
         403
     );
     // GET can't write.
-    assert_eq!(http(p, "GET", "/api/tool/remember", &[], "").status, 405);
-    // Nothing got in.
+    assert_eq!(http(p, "GET", "/api/action/cancel", &[], "").status, 405);
+    // The UI can't edit the graph at all.
+    assert_eq!(
+        http(
+            p,
+            "POST",
+            "/api/tool/remember",
+            &[
+                ("Content-Type", "application/json"),
+                ("X-Cairn-Token", &tok)
+            ],
+            &json!({"entities": [{"id": "svc:x"}]}).to_string()
+        )
+        .status,
+        405
+    );
     assert_eq!(http(p, "GET", "/api/stats", &[], "").json()["entities"], 0);
 
+    // With all of it, the write reaches the action (no such job here).
     let ok = http(
         p,
         "POST",
-        "/api/tool/remember",
+        "/api/action/cancel",
         &[
             ("Content-Type", "application/json"),
             ("X-Cairn-Token", &tok),
@@ -226,38 +255,24 @@ fn refuses_foreign_hosts_and_unauthenticated_writes() {
         ],
         &body,
     );
-    assert_eq!(ok.status, 200, "{}", ok.body);
-    assert_eq!(http(p, "GET", "/api/stats", &[], "").json()["entities"], 1);
+    assert_eq!(ok.status, 422, "{}", ok.body);
+    assert!(ok.body.contains("isn't queued or running"), "{}", ok.body);
 }
 
 #[test]
 fn api_round_trip() {
     let ui = start();
     let p = ui.port;
-    let tok = token(p);
-    let post = |name: &str, v: Value| {
-        http(
-            p,
-            "POST",
-            &format!("/api/tool/{name}"),
-            &[
-                ("Content-Type", "application/json"),
-                ("X-Cairn-Token", &tok),
-            ],
-            &v.to_string(),
-        )
-    };
     let v0 = http(p, "GET", "/api/version", &[], "").json()["version"].clone();
 
-    let r = post(
+    ui.agent(
         "remember",
         json!({
             "entities": [{"id": "svc:auth", "name": "Auth service", "type": "service", "summary": "Tokens"}],
             "observations": [{"entity": "svc:auth", "text": "Refresh tokens rotate on every use", "source": "src/auth.rs"}],
             "relations": [{"from": "svc:auth", "rel": "depends_on", "to": "db:users"}]
         }),
-    );
-    assert_eq!(r.status, 200, "{}", r.body);
+    ).unwrap();
     assert_ne!(
         http(p, "GET", "/api/version", &[], "").json()["version"],
         v0,
@@ -300,14 +315,8 @@ fn api_round_trip() {
     let filtered = http(p, "GET", "/api/graph?type=service", &[], "").json();
     assert_eq!(filtered["nodes"].as_array().unwrap().len(), 1);
 
-    // Tool errors are reported, not swallowed.
-    let bad = post("supersede", json!({"fact_id": 999}));
-    assert_eq!(bad.status, 422);
-    assert!(bad.json()["error"].as_str().unwrap().contains("999"));
-    assert_eq!(post("nope", json!({})).status, 404);
-
-    let f = post("forget", json!({"entity": "svc:auth"}));
-    assert_eq!(f.status, 200);
+    // An agent's forget shows up in the UI.
+    ui.agent("forget", json!({"entity": "svc:auth"})).unwrap();
     assert_eq!(http(p, "GET", "/api/node?id=svc:auth", &[], "").status, 422);
 }
 
@@ -315,7 +324,6 @@ fn api_round_trip() {
 fn narrows_the_map_to_a_project() {
     let ui = start();
     let p = ui.port;
-    let tok = token(p);
     let body = json!({
         "entities": [
             {"id": "project:a", "name": "Alpha", "type": "project"},
@@ -334,19 +342,8 @@ fn narrows_the_map_to_a_project() {
             {"from": "person:ina", "rel": "owns", "to": "svc:b1"},
             {"from": "concept:lonely", "rel": "relates_to", "to": "concept:other"}
         ]
-    })
-    .to_string();
-    let r = http(
-        p,
-        "POST",
-        "/api/tool/remember",
-        &[
-            ("Content-Type", "application/json"),
-            ("X-Cairn-Token", &tok),
-        ],
-        &body,
-    );
-    assert_eq!(r.status, 200, "{}", r.body);
+    });
+    ui.agent("remember", body).unwrap();
 
     let list = http(p, "GET", "/api/projects", &[], "").json();
     assert_eq!(list["projects"][0]["name"], "Alpha");
@@ -418,7 +415,6 @@ fn narrows_the_map_to_a_project() {
 fn timeline_lists_work_lanes_and_blockers_from_other_projects() {
     let ui = start();
     let p = ui.port;
-    let tok = token(p);
     let body = json!({
         "entities": [
             {"id": "project:a", "name": "Alpha", "type": "project"},
@@ -437,19 +433,8 @@ fn timeline_lists_work_lanes_and_blockers_from_other_projects() {
             // a blocker from outside the project is still on the timeline
             {"from": "issue:a-2", "rel": "depends_on", "to": "pr:sas-9"}
         ]
-    })
-    .to_string();
-    let r = http(
-        p,
-        "POST",
-        "/api/tool/remember",
-        &[
-            ("Content-Type", "application/json"),
-            ("X-Cairn-Token", &tok),
-        ],
-        &body,
-    );
-    assert_eq!(r.status, 200, "{}", r.body);
+    });
+    ui.agent("remember", body).unwrap();
 
     let v = http(p, "GET", "/api/timeline?project=project:a", &[], "").json();
     let ids: Vec<&str> = v["items"]
@@ -522,7 +507,6 @@ fn my_view_is_me_my_team_and_what_it_works_on() {
         port: p,
         _tmp: tmp,
     };
-    let tok = token(ui.port);
     let body = json!({
         "entities": [
             {"id": "person:ada-lovelace", "name": "Ada Lovelace", "type": "person"},
@@ -539,19 +523,8 @@ fn my_view_is_me_my_team_and_what_it_works_on() {
             {"from": "svc:api", "rel": "calls", "to": "svc:far"},
             {"from": "svc:b", "rel": "part_of", "to": "project:other"}
         ]
-    })
-    .to_string();
-    let r = http(
-        p,
-        "POST",
-        "/api/tool/remember",
-        &[
-            ("Content-Type", "application/json"),
-            ("X-Cairn-Token", &tok),
-        ],
-        &body,
-    );
-    assert_eq!(r.status, 200, "{}", r.body);
+    });
+    ui.agent("remember", body).unwrap();
 
     let list = http(p, "GET", "/api/projects", &[], "").json();
     assert_eq!(list["me"]["id"], "person:ada-lovelace", "{list}");
@@ -601,16 +574,12 @@ fn focuses_boil_down_to_status_next_blockers_and_work() {
             {"entity": "focus:mem", "text": "a plain finding"}
         ],
         "relations": [{"from": "pr:x-1", "rel": "part_of", "to": "focus:mem"}]
-    })
-    .to_string();
+    });
     let hdr = [
         ("Content-Type", "application/json"),
         ("X-Cairn-Token", tok.as_str()),
     ];
-    assert_eq!(
-        http(p, "POST", "/api/tool/remember", &hdr, &body).status,
-        200
-    );
+    ui.agent("remember", body).unwrap();
 
     let v = http(p, "GET", "/api/focuses", &[], "").json();
     let f = &v["focuses"][0];

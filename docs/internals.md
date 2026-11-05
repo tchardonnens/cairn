@@ -99,10 +99,10 @@ The page opens on **Today**: one card per *focus*, a thread of work you're drivi
 - **My team (default view):** cairn finds you as a `person` entity matching `$CAIRN_ME`, else your git `user.name` or `user.email`. *My team* shows you, the teams you're linked to (type `team`, e.g. `member_of`), the projects you or your teams are linked to, and everything directly linked to those teams and projects. It is the first view until you pick another one.
 - **Pull requests:** tracked PRs, grouped by state (in review, open, draft, merged, closed), for the selected project or for everything.
 - **Search:** one box, running the same hybrid search agents use. Each result, and each fact that matched, is labelled with how it was found: by name or id, as exact text, by shared words (typos forgiven), or by similar meaning. Matches stay lit on the map.
-- **Fix memory:** edit, delete or confirm facts (edits keep the earlier wording as history), add facts with sources, connect or disconnect entities, rename, pin, or forget. Every edit goes through the same code path as the agents' tools.
+- **Read-only memory:** the UI can't edit the graph; only agents write, through the MCP tools. Its only writes start, cancel or dismiss agent jobs and focus refreshes.
 - **Watch it live:** changes agents make in other sessions appear within two seconds.
 
-It is one page embedded in the binary, with no build step and no network access. The server listens on 127.0.0.1 only and refuses requests addressed to any other host, which blocks DNS rebinding. Writes need a per-run token that only the page itself can read, so other websites can't change your memory. A strict Content-Security-Policy applies, and agent-written text is always rendered as text.
+It is one page embedded in the binary, with no build step and no network access. The server listens on 127.0.0.1 only and refuses requests addressed to any other host, which blocks DNS rebinding. Those job actions need a per-run token that only the page itself can read, so other websites can't trigger them. A strict Content-Security-Policy applies, and agent-written text is always rendered as text.
 
 From the plugins, the launcher works too: `<plugin dir>/scripts/cairn ui`.
 

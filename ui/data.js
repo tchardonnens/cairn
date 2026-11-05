@@ -55,7 +55,7 @@ export async function poll() {
     const { version } = await api('/api/version');
     if (UI.version !== null && version !== UI.version) {
       UI.version = version;
-      if (!UI.editing) await refresh();
+      await refresh();
       const live = $('.live');
       if (live && !reduceMotion.matches) { live.classList.remove('pulse'); void live.offsetWidth; live.classList.add('pulse'); }
       if (live) live.textContent = 'Updated ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });

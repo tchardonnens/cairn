@@ -57,14 +57,13 @@ Two skills tell agents when to use these: `project-memory`, and `pr-tracking`, w
 cairn ui --open     # http://cairn.localhost:7878, from inside the project
 ```
 
-The UI is a local page for reading and fixing memory:
+The UI is a local, read-only page for memory. Only agents change the graph, through the MCP tools:
 
 - **Today:** one card per *focus* (an entity of type `focus`), showing its `Status:`, `Next:` and `Blocked:` facts and the work filed under it.
 - **Map:** the graph, filtered to your team, a project, or a search.
 - **Issues and pull requests:** tracked work, grouped by state.
-- **Editing:** edit, confirm or delete facts, connect entities, rename, pin and forget.
 
-It listens on 127.0.0.1 only, and only the page itself can write.
+It listens on 127.0.0.1 only. Its only buttons start, cancel or dismiss agent work. To fix a fact, ask an agent.
 
 ## Agent jobs
 

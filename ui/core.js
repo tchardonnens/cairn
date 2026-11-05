@@ -35,17 +35,6 @@ export async function api(path) {
   return j;
 }
 
-export async function tool(name, args) {
-  const r = await fetch('/api/tool/' + name, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Cairn-Token': TOKEN },
-    body: JSON.stringify(args),
-  });
-  const j = await r.json().catch(() => ({ error: r.statusText }));
-  if (!r.ok || j.error) throw new Error(j.error || r.statusText);
-  return j.text;
-}
-
 export async function postAction(name, args) {
   const r = await fetch('/api/action/' + name, {
     method: 'POST',
@@ -135,7 +124,6 @@ export const UI = {
   hidden: new Set(JSON.parse(readSaved('cairn.hidden') || '["issue","pull_request"]')), // hidden types; issues and PRs live on the Timeline
   stats: null,
   version: null,
-  editing: null,      // what form is open in the panel
   sections: {},       // open/closed state of collapsible panel sections
   projects: null,     // project entities the map can be narrowed to
   project: readSaved('cairn.project'), // chosen project id, '' for the whole map, null until chosen (then: my view)
