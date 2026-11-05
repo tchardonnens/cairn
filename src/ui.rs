@@ -298,6 +298,7 @@ pub fn handle(store: &mut Store, st: &mut UiState, req: &Request) -> Response {
         ("GET", "/app.js") => return Response::text("text/javascript; charset=utf-8", APP_JS),
         ("GET", "/app.css") => return Response::text("text/css; charset=utf-8", APP_CSS),
         ("GET", "/api/stats") => stats(store, st),
+        ("GET", "/api/usage") => crate::usage::usage(store),
         ("GET", "/api/version") => version(store, st),
         ("GET", "/api/graph") => graph(store, &req.query),
         ("GET", "/api/node") => node(store, req.query.get("id").map(String::as_str).unwrap_or("")),

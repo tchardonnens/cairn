@@ -370,13 +370,15 @@ what holds it.
    (state, review, checks), Linear for its issues and the owning team's related tickets, and \
    Slack (search the last 3 days for its key terms; read threads the user started for replies). \
    Note who else is working on it, and blockers owned by other teams.
-4. On each focus keep exactly one `Status:` fact (one sentence: where it stands, dated), one \
-   `Next:` fact (the user's next concrete action), and one `Blocked: <what> (<owner>)` fact per \
-   open blocker. Change them with `supersede` by fact id; never leave two `Status:` or two \
-   `Next:` facts. Delete a resolved blocker by superseding it without new text. Put details on \
-   the member entities, not on the focus.
+4. On each focus keep exactly one `Status:` fact, one `Next:` fact and one \
+   `Blocked: <what> (<person>)` fact per open blocker. The board is read at a glance, so keep \
+   them short and plain, no dates or ids: Status at most 12 words (\"waiting on review, backfill \
+   by Tue\"), Next at most 10 words, a verb first (\"ask Maya to approve the PR\"), Blocked at \
+   most 8 words plus one person's name (\"prod service identity (Quentin Verlhac)\"). Details and \
+   PR numbers go on the member entities. Change them with `supersede` by fact id; never leave two `Status:` or two \
+   `Next:` facts. Delete a resolved blocker by superseding it without new text.
 5. When all of a focus's work is merged or done, supersede its status with \
-   `Status: done <date>, <one-line outcome>`.
+   `Status: done, <outcome in a few words>`.
 
 Rules: outside cairn you are read-only. Never post, comment, react, approve, merge, close or \
 edit anything in GitHub, Linear or Slack. If a source isn't available, say so and continue \

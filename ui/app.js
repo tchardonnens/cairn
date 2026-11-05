@@ -100,8 +100,8 @@ async function act(fn, done) {
 // ------------------------------------------------------------------ theme
 
 const PALETTE = {
-  light: ['#7f97a5', '#ab9275', '#7f9d85', '#a08193', '#b49a6a', '#6f889b', '#8f9c6b', '#a87f6d', '#86969a', '#9a90b5', '#6f9c9a', '#b28a8a'],
-  dark: ['#6f8796', '#9a8266', '#6e8b74', '#8e7282', '#a08a5c', '#62798b', '#7f8b5e', '#966f5f', '#76858a', '#867ca1', '#5f8b89', '#9d7a7a'],
+  light: ['#3b82f6', '#f59e0b', '#10b981', '#ec4899', '#8b5cf6', '#06b6d4', '#84cc16', '#f97316', '#6366f1', '#14b8a6', '#ef4444', '#a855f7'],
+  dark: ['#60a5fa', '#fbbf24', '#34d399', '#f472b6', '#a78bfa', '#22d3ee', '#a3e635', '#fb923c', '#818cf8', '#2dd4bf', '#f87171', '#c084fc'],
 };
 let T = {};
 function readTheme() {
@@ -133,6 +133,7 @@ typeColor.cache = new Map();
 const G = { nodes: [], edges: [], byId: new Map(), adj: new Map(), alpha: 0, total: 0 };
 const V = { x: 0, y: 0, k: 1, w: 0, h: 0, dpr: 1 };
 const UI = {
+  openFocus: new Set(), // Today rows left open across live re-renders
   sel: null,          // selected entity id
   node: null,         // its details
   hover: null,
@@ -148,7 +149,7 @@ const UI = {
   sections: {},       // open/closed state of collapsible panel sections
   projects: null,     // project entities the map can be narrowed to
   project: readSaved('cairn.project'), // chosen project id, '' for the whole map, null until chosen (then: my view)
-  tab: readSaved('cairn.tab') || 'timeline', // 'timeline' or 'map'
+  tab: readSaved('cairn.tab') || 'timeline', // 'timeline', 'map' or 'usage'
   timeline: null,     // /api/timeline for the chosen project
   showDone: false,
 };
@@ -1387,9 +1388,10 @@ function attentionView(A) {
   if (!A.items.length) {
     out.push(h('h3', null, 'Needs attention'), h('p', { class: 'muted small' }, 'Nothing right now: no failing CI, conflicts, pending reviews or stalled work in memory.'));
   } else {
-    out.push(h('h3', null, 'Needs attention', h('span', { class: 'n' }, A.items.length)));
+    const SHOWN = 4;
     const ul = h('ul', { class: 'list attention' });
-    for (const it of A.items) {
+    const more = h('ul', { class: 'list attention' });
+    for (const [n, it] of A.items.entries()) {
       const job = liveJob.get(it.key);
       const buttons = [];
       if (it.runnable) {
@@ -1399,15 +1401,16 @@ function attentionView(A) {
         buttons.push(h('button', { type: 'button', class: 'link small', onclick: () => copyText(it.prompt, 'Prompt copied') }, 'Copy prompt'));
       }
       buttons.push(h('button', { type: 'button', class: 'link small', onclick: () => act(() => postAction('dismiss', { key: it.key }), 'Dismissed until it changes') }, 'Dismiss'));
-      ul.append(h('li', { class: 'att', 'data-sev': it.severity },
+      (n < SHOWN ? ul : more).append(h('li', { class: 'att', 'data-sev': it.severity },
         h('div', { class: 'att-head' },
           h('span', { class: 'att-kind', title: SEVERITY[it.severity] }, it.label),
           entityButton(it.entity, it.name),
           it.url ? linkChip(it.url) : null),
-        h('p', { class: 'att-reason' }, linkify(it.reason)),
+        h('p', { class: 'att-reason', title: it.reason }, linkify(it.reason)),
         h('div', { class: 'actions tight' }, ...buttons)));
     }
-    out.push(ul);
+    out.push(h('h3', null, 'Needs attention', h('span', { class: 'n' }, A.items.length)), ul);
+    if (more.childElementCount) out.push(collapsible('attention.more', h('h3', { class: 'small muted' }, `${more.childElementCount} more`), false, more));
   }
   if (A.jobs.length) {
     const ul = h('ul', { class: 'list' });
@@ -1543,59 +1546,92 @@ function workKey(i) {
 
 const DONE_STATUS = /^done\b/i;
 
-/** Today: one card per focus (where it stands, what's next, what holds it), and all tracked work folded below. */
+/** Leading "2026-11-05 23:00 CET, " or "done 2026-11-05, ": the row already says how fresh it is. */
+const STAMP = /^(?:(done|EOD)\s+)?\d{4}-\d{2}-\d{2}(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?(?:\s*(?:[A-Z]{2,4}|UTC|Z))?(?:\s+EOD)?\s*[,:;.\u2014-]?\s*/i;
+const unstamp = (t) => (t || '').replace(STAMP, '').replace(/^./, (c) => c.toUpperCase());
+
+/** Where a focus stands: done, waiting on someone else, or moving. */
+function focusState(f) {
+  if (f.status && DONE_STATUS.test(f.status.text)) return 'done';
+  return f.blocked.length ? 'waiting' : 'moving';
+}
+
+/** Today: one line per focus, grouped by where it stands; a row opens to the full story. */
 function renderTimeline() {
   const el = $('#timeline');
   const F = UI.focuses || { focuses: [], job: null };
-  const live = F.focuses.filter((f) => !(f.status && DONE_STATUS.test(f.status.text)));
-  const done = F.focuses.filter((f) => !live.includes(f));
+  const by = { moving: [], waiting: [], done: [] };
+  for (const f of F.focuses) by[focusState(f)].push(f);
+  const recent = (a, b) => b.updated_at - a.updated_at;
+  Object.values(by).forEach((l) => l.sort(recent));
   const job = F.job;
   const running = job && (job.state === 'queued' || job.state === 'running');
   const refresh = h('button', { type: 'button', class: 'btn small', disabled: running,
     onclick: () => act(() => postAction('refresh_focuses', {}), 'Refreshing focuses') }, running ? 'Refreshing…' : 'Refresh');
   const jobLine = job ? h('button', { type: 'button', class: 'link small', onclick: () => showJob(job.id) },
-    running ? `agent ${job.state}` : `${job.state === 'failed' ? 'last refresh failed' : 'refreshed'} ${ago(job.finished_at || job.created_at)}`) : h('span', null, 'never refreshed');
+    running ? `agent ${job.state}` : `${job.state === 'failed' ? 'last refresh failed' : 'refreshed'} ${ago(job.finished_at || job.created_at)}`) : h('span', { class: 'small' }, 'never refreshed');
   const today = new Date().toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' });
-  const blockedN = live.filter((f) => f.blocked.length).length;
+  const live = by.moving.length + by.waiting.length;
+  const verdict = !live ? 'Nothing in flight'
+    : [by.moving.length ? `${by.moving.length} moving` : null, by.waiting.length ? `${by.waiting.length} waiting on others` : null].filter(Boolean).join(', ');
   const out = [h('header', { class: 'today-head' },
-    h('div', null, h('p', { class: 'today-date' }, today), h('h2', null, live.length ? 'What’s going on' : 'No focus yet')),
-    h('div', { class: 'today-tools' },
-      h('p', { class: 'today-sum' },
-        h('span', null, h('b', null, live.length), live.length === 1 ? ' focus' : ' focuses'),
-        h('span', { class: blockedN ? 'warn' : '' }, h('b', null, blockedN), ' blocked'),
-        h('span', { class: 'muted' }, jobLine)),
-      refresh))];
-  if (!live.length) out.push(h('div', { class: 'today-empty' },
-    h('p', { class: 'muted' }, 'Focuses are the threads you’re driving. An agent groups your latest memories into them and checks GitHub, Linear and Slack every few hours. Press Refresh to run it now.')));
-  out.push(h('div', { class: 'focuses' }, ...live.map(focusCard)));
-  if (done.length) out.push(h('section', { class: 'tsec' }, collapsible('today.focus-done', h('h3', { class: 'tsec-head' }, 'Done', h('span', { class: 'n' }, done.length)), h('div', { class: 'focuses' }, ...done.map(focusCard)))));
+    h('div', null, h('p', { class: 'today-date' }, today), h('h2', null, verdict)),
+    h('div', { class: 'today-tools' }, jobLine, refresh))];
+  if (!F.focuses.length) out.push(h('div', { class: 'today-empty' },
+    h('p', { class: 'muted' }, 'Focuses are the threads you’re driving. Refresh asks an agent to group your latest memories into them and check GitHub, Linear and Slack.')));
+  const group = (key, title, list, fold) => {
+    if (!list.length) return null;
+    const head = h('h3', { class: 'tsec-head' }, title, h('span', { class: 'n' }, list.length));
+    const body = h('div', { class: 'frows' }, ...list.map(focusRow));
+    return h('section', { class: 'tsec' }, fold ? collapsible('today.' + key, head, false, body) : [head, body]);
+  };
+  out.push(group('moving', 'Moving', by.moving), group('waiting', 'Waiting on others', by.waiting), group('focus-done', 'Done', by.done, true));
   const work = renderWork();
   if (work) out.push(h('section', { class: 'tsec all-work' }, collapsible('today.work', h('h3', { class: 'tsec-head' }, 'All tracked work', h('span', { class: 'hint' }, 'tickets and pull requests, in order')), false, work)));
   el.replaceChildren(h('div', { class: 'today' }, ...out));
 }
 
-/** One focus: status, next step, blockers, its work as chips, and how fresh it is. */
-function focusCard(f) {
-  const fresh = Math.max(f.updated_at, f.status ? f.status.at : 0);
+/** "Prod backfill needs X (Quentin Verlhac, IAM; Fri)" -> who: "Quentin Verlhac", what: "Prod backfill needs X". */
+function blocker(text) {
+  const t = unstamp(text);
+  const m = /^(.*?)\s*\(([^()]*)\)\s*\.?$/.exec(t);
+  if (!m) return { who: null, what: t };
+  return { who: m[2].split(/[,;]/)[0].trim(), what: m[1] };
+}
+
+/** One focus, one line: who it waits on, or what's next. Opening it adds the other blockers and its work. */
+function focusRow(f) {
+  const state = focusState(f);
   const open = f.work.filter((w) => !(w.state && CLOSED.test(w.state)));
-  const closed = f.work.length - open.length;
+  const fresh = Math.max(f.updated_at, f.status ? f.status.at : 0);
+  const bs = f.blocked.map((b) => ({ ...blocker(b.text), full: unstamp(b.text) }));
+  const who = [...new Set(bs.map((b) => b.who).filter(Boolean))];
+  let head;
+  if (state === 'waiting') head = who.length
+    ? [h('b', null, 'Waiting on '), who.slice(0, 2).join(' and '), who.length > 2 ? ` +${who.length - 2}` : '']
+    : [h('b', null, 'Waiting: '), bs[0].what];
+  else if (state === 'done') head = f.status ? unstamp(f.status.text.replace(/^done\b\s*/i, '')) : 'Done';
+  else head = f.next ? [h('b', null, 'Next: '), unstamp(f.next.text)] : f.status ? unstamp(f.status.text) : h('span', { class: 'muted' }, 'No status yet');
   const chip = (w) => {
     const [key] = workKey(w);
-    const k = w.state && CLOSED.test(w.state) ? 'done' : w.state && /draft/i.test(w.state) ? 'draft' : 'active';
+    const k = w.state && /draft/i.test(w.state) ? 'draft' : 'active';
     return h('button', { type: 'button', class: 'wchip', 'data-k': k, onclick: () => select(w.id), title: `${w.name}${w.state ? ' · ' + w.state : ''}` },
-      h('span', { class: 'tkey' }, key), w.state ? h('span', { class: 'wstate' }, w.state.toLowerCase()) : null);
+      h('span', { class: 'tkey' }, key));
   };
-  const line = (label, cls, fact) => h('div', { class: 'fline ' + cls },
-    h('span', { class: 'flabel' }, label), h('p', null, linkify(fact.text)));
-  return h('article', { class: 'fcard' + (f.blocked.length ? ' is-blocked' : '') + (UI.sel === f.id ? ' selected' : '') },
-    h('header', { class: 'fcard-head' },
-      h('button', { type: 'button', class: 'fcard-title', onclick: () => select(f.id) }, f.name),
-      h('span', { class: 'meta' }, ago(fresh))),
-    f.status ? h('p', { class: 'fstatus' }, linkify(f.status.text)) : h('p', { class: 'fstatus muted' }, f.summary || 'No status yet.'),
-    f.next ? line('Next', 'next', f.next) : null,
-    ...f.blocked.map((b) => line('Blocked', 'blocked', b)),
-    f.work.length ? h('div', { class: 'fwork' }, ...open.map(chip),
-      closed ? h('span', { class: 'meta' }, `+${closed} done`) : null) : null);
+  const tip = [f.status && unstamp(f.status.text), f.next && 'Next: ' + unstamp(f.next.text), ...bs.map((b) => 'Waiting: ' + b.full)].filter(Boolean).join('\n\n');
+  const row = h('details', { class: 'frow', 'data-state': state, open: UI.openFocus.has(f.id) },
+    h('summary', { title: tip },
+      h('span', { class: 'fdot', 'aria-hidden': 'true' }),
+      h('span', { class: 'ftitle' }, f.name),
+      h('span', { class: 'fhead' }, head),
+      h('span', { class: 'fmeta' }, ago(fresh).replace(' ago', ''))),
+    h('div', { class: 'fbody' },
+      ...bs.map((b) => h('p', { class: 'fbit blocked' }, b.who ? h('b', null, b.who) : null, b.who ? ' · ' : null, linkify(b.what))),
+      state !== 'done' && f.next && state === 'waiting' ? h('p', { class: 'fbit next' }, h('b', null, 'Then '), linkify(unstamp(f.next.text))) : null,
+      h('div', { class: 'fwork' }, ...open.map(chip),
+        h('button', { type: 'button', class: 'link small', onclick: () => select(f.id) }, 'Details'))));
+  row.addEventListener('toggle', () => { if (row.open) UI.openFocus.add(f.id); else UI.openFocus.delete(f.id); });
+  return row;
 }
 
 /** All tracked tickets and PRs: the one thing to do now, what's next, what's stuck and on whom. */
@@ -1713,15 +1749,67 @@ function setTab(tab) {
 }
 
 function renderTabs() {
-  const tab = UI.tab === 'map' ? 'map' : 'timeline';
+  const tab = ['map', 'usage'].includes(UI.tab) ? UI.tab : 'timeline';
   const open = UI.focuses ? UI.focuses.focuses.filter((f) => !(f.status && DONE_STATUS.test(f.status.text))).length : 0;
   $('#tabMap').setAttribute('aria-selected', String(tab === 'map'));
   $('#tabTimeline').setAttribute('aria-selected', String(tab === 'timeline'));
+  $('#tabUsage').setAttribute('aria-selected', String(tab === 'usage'));
   $('#tabTimeline').textContent = open ? `Today (${open})` : 'Today';
   $('#timeline').hidden = tab !== 'timeline';
+  $('#usage').hidden = tab !== 'usage';
   if (tab === 'timeline') renderTimeline();
+  if (tab === 'usage') renderUsage();
+}
+
+/** How much cairn gets used: graph activity and cairn calls in Codex session logs. */
+async function renderUsage() {
+  const el = $('#usage');
+  if (!el.firstChild) el.replaceChildren(h('div', { class: 'today' }, h('p', { class: 'muted' }, 'Reading session logs…')));
+  let U;
+  try { U = await api('/api/usage'); } catch (e) { el.replaceChildren(h('div', { class: 'today' }, h('p', { class: 'muted' }, 'Could not load usage: ' + e.message))); return; }
+  const G = U.graph, S = U.sessions;
+  const num = (n) => Number(n || 0).toLocaleString();
+  const tok = (n) => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n || 0);
+  const stat = (n, label) => h('div', { class: 'ustat' }, h('b', null, n), h('span', null, label));
+  const since = U.since ? new Date(U.since * 1000).toLocaleDateString([], { day: 'numeric', month: 'long', year: 'numeric' }) : 'never';
+  const max = Math.max(1, ...G.per_day.map((d) => d.facts));
+  const out = [h('header', { class: 'today-head' },
+    h('div', null, h('p', { class: 'today-date' }, `since ${since}`), h('h2', null, 'Usage')))];
+  out.push(h('section', { class: 'tsec' }, h('h3', { class: 'tsec-head' }, 'Memory'),
+    h('div', { class: 'ugrid' },
+      stat(num(G.entities), 'entities'), stat(num(G.live), 'current facts'), stat(num(G.superseded), 'facts replaced'),
+      stat(num(G.relations), 'relations'), stat(num(G.reads), 'entity reads'))));
+  if (S) {
+    const c = S.calls || {};
+    out.push(h('section', { class: 'tsec' }, h('h3', { class: 'tsec-head' }, 'Agent sessions', h('span', { class: 'hint' }, S.sources.map((x) => x.name).join(', '))),
+      h('div', { class: 'ugrid' },
+        stat(`${S.with_cairn} / ${S.total}`, 'sessions used cairn'),
+        stat(num(c.recall), 'recalls'),
+        stat(num(S.recall_hits), `recalls with results (${num(S.recall_empty)} empty)`),
+        stat(tok(S.recall_tokens_median), 'median tokens per recall'),
+        stat(num(c.remember), 'remembers'), stat(num(c.supersede), 'supersedes')),
+      h('table', { class: 'utable' },
+        h('thead', null, h('tr', null, h('th', null, 'Agent'), h('th', null, 'sessions'), h('th', null, 'used cairn'), h('th', null, 'recalls'), h('th', null, 'remembers'))),
+        h('tbody', null, ...S.sources.map((x) => h('tr', { title: x.dir }, h('td', null, x.name), h('td', null, num(x.total)),
+          h('td', null, num(x.with_cairn)), h('td', null, num(x.calls.recall)), h('td', null, num(x.calls.remember)))))),
+      h('table', { class: 'utable' },
+        h('thead', null, h('tr', null, h('th', null, 'Median per session'), h('th', null, 'with cairn'), h('th', null, 'without'))),
+        h('tbody', null,
+          h('tr', null, h('td', null, 'tokens'), h('td', null, tok(S.with.tokens)), h('td', null, tok(S.without.tokens))),
+          h('tr', null, h('td', null, 'tool calls'), h('td', null, num(S.with.calls)), h('td', null, num(S.without.calls))))),
+      h('p', { class: 'small muted' }, 'Sessions using cairn tend to be the long, multi-day tasks, so this is not a measure of savings. Token totals include cached tokens.')));
+  }
+  out.push(h('section', { class: 'tsec' }, h('h3', { class: 'tsec-head' }, 'Facts saved per day'),
+    h('div', { class: 'ubars' }, ...G.per_day.map((d) => h('div', { class: 'ubar', title: `${d.day}: ${d.facts}` },
+      h('span', { style: { height: `${(100 * d.facts) / max}%` } }), h('small', null, d.day.slice(5)))))));
+  if (G.top.length) out.push(h('section', { class: 'tsec' }, h('h3', { class: 'tsec-head' }, 'Most read'),
+    h('ol', { class: 'utop' }, ...G.top.map((t) => h('li', null,
+      h('button', { type: 'button', class: 'link', onclick: () => select(t.id) }, t.name), h('span', { class: 'meta' }, ` ${t.reads}`))))));
+  if (U.jobs.length) out.push(h('p', { class: 'small muted' }, 'Agent jobs: ' + U.jobs.map((j) => `${j.count} ${j.state}`).join(', ')));
+  el.replaceChildren(h('div', { class: 'today' }, ...out));
 }
 $('#tabMap').onclick = () => setTab('map');
+$('#tabUsage').onclick = () => setTab('usage');
 $('#tabTimeline').onclick = () => setTab('timeline');
 
 // ------------------------------------------------------------------ panel width

@@ -11,6 +11,7 @@
 //! - [`hooks`]: Claude Code hook entry points
 //! - [`pr`]: pull request tracking (state, project, touched entities)
 //! - [`attention`]: rules over the graph for what needs doing; [`jobs`]: agents run on them
+//! - [`usage`]: how much cairn gets used (graph activity, session logs)
 //! - [`ui`]: local web UI to see and edit the graph (`cairn ui`)
 
 pub mod attention;
@@ -28,6 +29,7 @@ pub mod pr;
 pub mod search;
 pub mod store;
 pub mod ui;
+pub mod usage;
 pub mod util;
 pub mod vector;
 
