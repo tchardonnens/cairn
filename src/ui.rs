@@ -29,7 +29,16 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
-const APP_JS: &str = include_str!("../ui/app.js");
+/// ES modules, loaded by the browser from `main.js`; no build step.
+const MODULES: &[(&str, &str)] = &[
+    ("/main.js", include_str!("../ui/main.js")),
+    ("/core.js", include_str!("../ui/core.js")),
+    ("/data.js", include_str!("../ui/data.js")),
+    ("/map.js", include_str!("../ui/map.js")),
+    ("/panel.js", include_str!("../ui/panel.js")),
+    ("/today.js", include_str!("../ui/today.js")),
+    ("/usage.js", include_str!("../ui/usage.js")),
+];
 const APP_CSS: &str = include_str!("../ui/app.css");
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -287,6 +296,12 @@ fn random_token() -> String {
 // ---------------------------------------------------------------- routing
 
 pub fn handle(store: &mut Store, st: &mut UiState, req: &Request) -> Response {
+    if let Some((_, js)) = MODULES
+        .iter()
+        .find(|(m, _)| req.method == "GET" && *m == req.path)
+    {
+        return Response::text("text/javascript; charset=utf-8", js);
+    }
     let r = match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => {
             return Response {
@@ -295,7 +310,6 @@ pub fn handle(store: &mut Store, st: &mut UiState, req: &Request) -> Response {
                 body: INDEX_HTML.replace("{{TOKEN}}", &st.token).into_bytes(),
             };
         }
-        ("GET", "/app.js") => return Response::text("text/javascript; charset=utf-8", APP_JS),
         ("GET", "/app.css") => return Response::text("text/css; charset=utf-8", APP_CSS),
         ("GET", "/api/stats") => stats(store, st),
         ("GET", "/api/usage") => crate::usage::usage(store),

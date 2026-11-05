@@ -109,7 +109,29 @@ fn serves_page_and_assets_with_strict_headers() {
             .contains("Content-Security-Policy: default-src 'none'; script-src 'self'")
     );
     assert!(r.head.contains("X-Content-Type-Options: nosniff"));
-    assert_eq!(http(ui.port, "GET", "/app.js", &[], "").status, 200);
+    for m in ["main", "core", "data", "map", "panel", "today", "usage"] {
+        assert_eq!(
+            http(ui.port, "GET", &format!("/{m}.js"), &[], "").status,
+            200,
+            "{m}.js"
+        );
+    }
+    // Every module the page imports is served.
+    for js in ["main", "core", "data", "map", "panel", "today", "usage"] {
+        let body = http(ui.port, "GET", &format!("/{js}.js"), &[], "").body;
+        for line in body.lines().filter(|l| l.starts_with("import ")) {
+            let path = line
+                .rsplit("from '.")
+                .next()
+                .unwrap()
+                .trim_end_matches("';");
+            assert_eq!(
+                http(ui.port, "GET", path, &[], "").status,
+                200,
+                "{js}.js imports {path}"
+            );
+        }
+    }
     assert_eq!(http(ui.port, "GET", "/app.css", &[], "").status, 200);
     assert_eq!(http(ui.port, "GET", "/nope", &[], "").status, 404);
     assert_ne!(token(ui.port), token(ui.port).replace(|_: char| true, "0"));
