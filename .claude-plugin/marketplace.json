@@ -1,6 +1,9 @@
 {
   "name": "cairn",
-  "owner": { "name": "Thomas Chardonnens" },
+  "owner": {
+    "name": "Thomas Chardonnens"
+  },
+  "description": "cairn: persistent knowledge graph memory for coding agents",
   "plugins": [
     {
       "name": "cairn",
