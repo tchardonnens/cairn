@@ -8,6 +8,7 @@ import { setTab } from './today.js';
 
 $('#tabMap').onclick = () => setTab('map');
 $('#tabUsage').onclick = () => setTab('usage');
+$('#tabLatent').onclick = () => setTab('latent');
 $('#tabTimeline').onclick = () => setTab('timeline');
 
 // ------------------------------------------------------------------ panel width

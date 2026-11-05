@@ -24,6 +24,7 @@ pub mod git;
 pub mod hooks;
 pub mod index;
 pub mod jobs;
+pub mod latent;
 pub mod mcp;
 pub mod pr;
 pub mod search;

@@ -61,6 +61,7 @@ The UI is a local, read-only page for memory. Only agents change the graph, thro
 
 - **Today:** one card per *focus* (an entity of type `focus`), showing its `Status:`, `Next:` and `Blocked:` facts and the work filed under it.
 - **Map:** the graph, filtered to your team, a project, or a search.
+- **Latent:** entities placed by the meaning of their text (embeddings projected to 2D), so related work clusters even when it isn't linked.
 - **Issues and pull requests:** tracked work, grouped by state.
 
 It listens on 127.0.0.1 only. Its only buttons start, cancel or dismiss agent work. To fix a fact, ask an agent.

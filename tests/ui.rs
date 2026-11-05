@@ -123,7 +123,9 @@ fn serves_page_and_assets_with_strict_headers() {
             .contains("Content-Security-Policy: default-src 'none'; script-src 'self'")
     );
     assert!(r.head.contains("X-Content-Type-Options: nosniff"));
-    for m in ["main", "core", "data", "map", "panel", "today", "usage"] {
+    for m in [
+        "main", "core", "data", "map", "panel", "today", "usage", "latent",
+    ] {
         assert_eq!(
             http(ui.port, "GET", &format!("/{m}.js"), &[], "").status,
             200,
@@ -131,7 +133,9 @@ fn serves_page_and_assets_with_strict_headers() {
         );
     }
     // Every module the page imports is served.
-    for js in ["main", "core", "data", "map", "panel", "today", "usage"] {
+    for js in [
+        "main", "core", "data", "map", "panel", "today", "usage", "latent",
+    ] {
         let body = http(ui.port, "GET", &format!("/{js}.js"), &[], "").body;
         for line in body.lines().filter(|l| l.starts_with("import ")) {
             let path = line
@@ -602,4 +606,43 @@ fn focuses_boil_down_to_status_next_blockers_and_work() {
         http(p, "GET", "/api/focuses", &[], "").json()["job"]["kind"],
         "focus_refresh"
     );
+}
+
+#[test]
+fn latent_space_places_embedded_entities_in_2d() {
+    let ui = start();
+    let p = ui.port;
+    assert_eq!(
+        http(p, "GET", "/api/latent", &[], "").json()["points"],
+        json!([]),
+        "nothing embedded yet"
+    );
+    // An agent with an embedder writes and indexes three entities.
+    let db = ui._tmp.path().join("g.db");
+    let mut s = Store::new(cairn::db::open(&db).unwrap(), ui._tmp.path().to_path_buf())
+        .with_embedder(cairn::embed::EmbedHandle::ready(std::sync::Arc::new(
+            cairn::embed::Hash::new(64),
+        )));
+    cairn::mcp::call_tool(
+        &mut s,
+        "remember",
+        &json!({"entities": [
+            {"id": "svc:auth", "name": "Auth service", "type": "service"},
+            {"id": "svc:authz", "name": "Auth policy service", "type": "service"},
+            {"id": "team:core", "name": "Core team", "type": "team"}
+        ]}),
+    )
+    .unwrap();
+    s.embed_pending().unwrap();
+
+    let v = http(p, "GET", "/api/latent", &[], "").json();
+    let pts = v["points"].as_array().unwrap();
+    assert_eq!(pts.len(), 3, "{v}");
+    assert_eq!(v["model"], "hash:64");
+    for pt in pts {
+        let (x, y) = (pt["x"].as_f64().unwrap(), pt["y"].as_f64().unwrap());
+        assert!(x.abs() <= 1.0001 && y.abs() <= 1.0001, "{pt}");
+    }
+    let total = v["explained"][0].as_f64().unwrap() + v["explained"][1].as_f64().unwrap();
+    assert!(total > 0.99, "three points fit in a plane: {v}");
 }

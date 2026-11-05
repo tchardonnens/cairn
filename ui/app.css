@@ -555,6 +555,12 @@ body.resizing { cursor: col-resize; user-select: none; }
 .job-dialog::backdrop { background: color-mix(in srgb, var(--granite) 35%, transparent); }
 .job-pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow: auto; background: var(--mist); border-radius: 8px; padding: 10px; font-size: var(--step--1); }
 
+.latent { display: flex; flex-direction: column; overflow: hidden; }
+.latent-head { padding: 22px 28px 0; margin-right: 260px; }
+.latent-head h2 { margin: 0 0 4px; font-size: var(--step-3); font-weight: 700; letter-spacing: -0.02em; }
+.latent-key { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 8px 0 0; font-size: var(--step--1); color: var(--slate); }
+.latent-key i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; }
+.latent-canvas { flex: 1; min-height: 0; width: 100%; display: block; }
 .ugrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
 .ustat { padding: 12px 14px; border: 1px solid var(--contour); border-radius: 10px; background: var(--paper); }
 .ustat b { display: block; font-size: var(--step-2); font-variant-numeric: tabular-nums; color: var(--granite); }

@@ -1,6 +1,7 @@
 import { $, UI, ago, api, h, postAction } from './core.js';
 import { displayName } from './map.js';
 import { act, collapsible, linkify, refresh, renderPanel, select, showJob } from './panel.js';
+import { renderLatent } from './latent.js';
 import { renderUsage } from './usage.js';
 
 // ------------------------------------------------------------------ timeline
@@ -268,14 +269,17 @@ export function setTab(tab) {
 }
 
 export function renderTabs() {
-  const tab = ['map', 'usage'].includes(UI.tab) ? UI.tab : 'timeline';
+  const tab = ['map', 'usage', 'latent'].includes(UI.tab) ? UI.tab : 'timeline';
   const open = UI.focuses ? UI.focuses.focuses.filter((f) => !(f.status && DONE_STATUS.test(f.status.text))).length : 0;
   $('#tabMap').setAttribute('aria-selected', String(tab === 'map'));
   $('#tabTimeline').setAttribute('aria-selected', String(tab === 'timeline'));
   $('#tabUsage').setAttribute('aria-selected', String(tab === 'usage'));
+  $('#tabLatent').setAttribute('aria-selected', String(tab === 'latent'));
   $('#tabTimeline').textContent = open ? `Today (${open})` : 'Today';
   $('#timeline').hidden = tab !== 'timeline';
   $('#usage').hidden = tab !== 'usage';
+  $('#latent').hidden = tab !== 'latent';
   if (tab === 'timeline') renderTimeline();
   if (tab === 'usage') renderUsage();
+  if (tab === 'latent') renderLatent();
 }

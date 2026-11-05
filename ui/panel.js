@@ -1,6 +1,7 @@
 import { $, G, UI, ago, api, h, plural, postAction, relText, toast } from './core.js';
 import { loadGraph, loadNode, loadProjects, refreshCore } from './data.js';
 import { ICONS, centerOn, displayName, fit, iconEl } from './map.js';
+import { redrawLatent } from './latent.js';
 import { loadTimeline, workProgress } from './today.js';
 
 // ------------------------------------------------------------------ actions
@@ -192,6 +193,7 @@ export function sourceEl(f, n) {
 // ------------------------------------------------------------------ panel
 
 export function renderPanel() {
+  redrawLatent(); // selection and search highlights
   const p = $('#panel');
   const scroll = p.scrollTop;
   p.replaceChildren();
