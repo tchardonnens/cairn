@@ -10,8 +10,10 @@
 //! - [`mcp`]: synchronous stdio MCP server
 //! - [`hooks`]: Claude Code hook entry points
 //! - [`pr`]: pull request tracking (state, project, touched entities)
+//! - [`attention`]: rules over the graph for what needs doing; [`jobs`]: agents run on them
 //! - [`ui`]: local web UI to see and edit the graph (`cairn ui`)
 
+pub mod attention;
 pub mod backup;
 pub mod brief;
 pub mod config;
@@ -20,6 +22,7 @@ pub mod embed;
 pub mod git;
 pub mod hooks;
 pub mod index;
+pub mod jobs;
 pub mod mcp;
 pub mod pr;
 pub mod search;

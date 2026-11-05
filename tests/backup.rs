@@ -217,6 +217,7 @@ fn a_running_server_backs_up_on_its_own() {
     }
     let backups = tmp.path().join("bk");
     let mut child = Command::new(env!("CARGO_BIN_EXE_cairn"))
+        .env("XDG_CONFIG_HOME", "/nonexistent-cairn-test-config")
         .args(["ui", "--port", "0"])
         .env("CAIRN_DB", &db)
         .env("CAIRN_PROJECT_DIR", tmp.path())

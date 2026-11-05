@@ -100,6 +100,8 @@ cairn ui --open     # and open the browser
 
 A local page that draws the graph as a map. Each entity is a badge sized by how connected it is, with an icon for its type and its title underneath. The layout reserves room for every title, so none overlap a neighbour, and fitting the view never shrinks titles below a readable size: a graph too dense for the screen stays readable and you pan to the rest. Types are free-form, so icons are matched by keyword: `db`, `postgres` and `datastore` all get the database icon, and `microservice` gets the service icon. The set covers services, databases, tables, endpoints, modules, packages, files, code, people, teams, decisions, conventions, concepts, queues, external providers, config, jobs, tests, warnings, docs, repos, secrets, security, metrics and UI; anything else gets a neutral icon. A lichen dot marks entities holding stale facts, and a pin marks pinned ones.
 
+The page opens on **Today**: one card per *focus*, a thread of work you're driving now (an entity of type `focus`). Each card shows only the focus's `Status:`, `Next:` and `Blocked:` facts and the work linked to it with `part_of`. The Refresh button runs an agent job (`CAIRN_JOB_CMD`, see [Agent jobs](#agent-jobs)) that groups recent memories into focuses and checks their PRs, Linear issues and Slack threads read-only, then rewrites those facts. A run can use a lot of tokens (a large graph took about 1.7M), so it never runs on its own unless you set `CAIRN_FOCUS_EVERY` (e.g. `4h`); it then runs at most that often, and only when memory changed. All tracked tickets and PRs stay below, folded, in the order to do them. Data: `GET /api/focuses`, `GET /api/timeline[?project=]`.
+
 - **Browse:** drag, zoom, click a stone to read it, double-click to explore its neighbourhood. The type legend doubles as a filter.
 - **Pick a project:** when the graph has entities of type `project` (or `repo`, `repository`), a picker at the top of the sidebar narrows the map, *Recently changed* and *Worth checking* to one of them. The map then shows only the project and the entities directly linked to it, in either direction (`part_of`, `owns`, `touches`, …), and the relations among them; nothing further away, and search results outside the project aren't pulled in. An entity linked to several projects, like a person on two teams, appears in each. *Not in a project* shows what no project is linked to. The choice is remembered.
 - **My team (default view):** cairn finds you as a `person` entity matching `$CAIRN_ME`, else your git `user.name` or `user.email`. *My team* shows you, the teams you're linked to (type `team`, e.g. `member_of`), the projects you or your teams are linked to, and everything directly linked to those teams and projects. It is the first view until you pick another one.
@@ -126,6 +128,12 @@ The brief is also available on demand as the MCP resource `cairn://brief`.
 
 ## Install
 
+**Before you start:**
+
+- **Rust.** The plugin compiles cairn on your machine. Install the toolchain with [rustup](https://rustup.rs) (`curl https://sh.rustup.rs -sSf | sh`) and make sure `cargo` is on your `PATH`.
+- **Access to the repository.** It is private: ask to be added, and check that `git clone git@github.com:tchardonnens/cairn.git` works.
+- **First session.** The first session starts the build in the background (a few minutes; log in the plugin data directory, `build.log`) and says so. cairn's tools appear in the session after that. Plugin updates rebuild the same way: the old binary keeps working until the new one is ready.
+
 ### Claude Code
 
 ```bash
@@ -140,7 +148,7 @@ codex plugin marketplace add tchardonnens/cairn
 codex plugin add cairn@cairn
 ```
 
-Both hosts share the skill, the hooks and the launcher. Claude Code reads `.claude-plugin/`; Codex reads the portable `plugin.json` and `mcp.json` at the root, and `.agents/plugins/marketplace.json`. The first session builds the binary in the background with `cargo` into the plugin's data directory. To skip that, prebuild it with `cargo install --path .`.
+Both hosts share the skill, the hooks and the launcher. Claude Code reads `.claude-plugin/`; Codex reads the portable `plugin.json` and `mcp.json` at the root, and `.agents/plugins/marketplace.json`. The first session builds the binary in the background with `cargo` into the plugin's data directory, and each plugin update whose version differs from the installed binary rebuilds it once. To skip that, prebuild it with `cargo install --path .` (a binary on your `PATH` is still replaced by a plugin-local build when its version is behind).
 
 ### Any other MCP client
 
@@ -209,6 +217,25 @@ cairn pr record <url|number>   # track a PR the hook didn't see (opened in the b
 cairn pr sync                  # re-check every open PR now
 ```
 
+## Agent jobs
+
+cairn turns what it knows into a short list of things that need you: PRs with failing CI, conflicts, review comments or no activity for a week, work blocked on a quiet PR, and old "next:" notes. They show under *Needs attention* in the UI, through the MCP tool `next`, and with `cairn next`.
+
+Some items can be handed to an agent: **Run agent** in the UI (or `cairn run <key>`) queues a job that `cairn ui` (or `cairn jobs work`) runs with `CAIRN_JOB_CMD`, by default `codex exec --skip-git-repo-check --cd {cwd} -`, in your clone of the repository (found under `CAIRN_REPOS`, default `~/Dev:~/src:~/code`). Know what that means before you click:
+
+- **The agent changes your code and pushes.** For a PR item it works in a worktree on the PR branch, commits, and pushes to that branch with `--force-with-lease`. It never merges, closes, approves or comments. Merge, stale and waiting items can't be run, only copied as a prompt.
+- **It uses your agent's account and tokens**, with the permissions your agent CLI has.
+- **Nothing runs unless you start it**, except the focus refresh when you set `CAIRN_FOCUS_EVERY`. `cairn ui --no-jobs` turns the runner off.
+
+Each finished job leaves a dated fact on the entity, and its log in `<graph dir>/jobs/<n>.log`. `cairn jobs`, `cairn jobs show <n>` and `cairn jobs cancel <n>` manage them; *Copy prompt* gives you the prompt to run yourself instead.
+
+| Setting | Default | |
+|---|---|---|
+| `CAIRN_JOB_CMD` | `codex exec --skip-git-repo-check --cd {cwd} -` | the agent command; `{cwd}` is the job's directory, the prompt comes on stdin |
+| `CAIRN_JOBS_MAX` | 1 | jobs running at once |
+| `CAIRN_REPOS` | `~/Dev:~/src:~/code` | where your repository clones live |
+| `CAIRN_FOCUS_EVERY` | off | refresh focuses on their own, e.g. `4h` |
+
 ## Backups
 
 Graphs back themselves up. While an agent session or `cairn ui` is running, cairn checks every five minutes. Once an hour has passed since the last snapshot, it takes a new one, but only if memory actually changed. No daemon is needed: every write goes through a cairn process, so nothing can change while none is running.
@@ -252,6 +279,7 @@ cairn recall [query] [--mode M] [--type T] [--namespace NS] [--source P] [--rela
 cairn ui [--port N] [--open]
 cairn backup [list | restore <FILE|latest>] | export [--out FILE]
 cairn pr list [--all] | pr record <url|number|branch> [-R owner/repo] | pr sync
+cairn next | run <key> | dismiss <key> | jobs [list | show <n> | cancel <n> | work]
 cairn reindex | brief [--budget N] | stats | refresh | path | hook <session-start|stop|post-tool-use>
 ```
 

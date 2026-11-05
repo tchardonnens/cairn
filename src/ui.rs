@@ -304,7 +304,13 @@ pub fn handle(store: &mut Store, st: &mut UiState, req: &Request) -> Response {
         ("GET", "/api/search") => search_api(store, &req.query),
         ("GET", "/api/overview") => overview(store, &req.query),
         ("GET", "/api/projects") => projects(store),
-        ("GET", "/api/issues") => issues(store, &req.query),
+        ("GET", "/api/timeline") => timeline(store, &req.query),
+        ("GET", "/api/focuses") => focuses(store),
+        ("GET", "/api/attention") => attention(store, &req.query),
+        ("GET", "/api/job") => job_detail(store, &req.query),
+        ("POST", p) if p.starts_with("/api/action/") => {
+            return action(store, st, req, &p["/api/action/".len()..]);
+        }
         ("POST", p) if p.starts_with("/api/tool/") => {
             return tool(store, st, req, &p["/api/tool/".len()..]);
         }
@@ -319,16 +325,24 @@ pub fn handle(store: &mut Store, st: &mut UiState, req: &Request) -> Response {
     }
 }
 
-fn tool(store: &mut Store, st: &mut UiState, req: &Request, name: &str) -> Response {
+/// Token and content-type checks every write needs.
+fn check_write(st: &UiState, req: &Request) -> std::result::Result<(), Response> {
     if req.headers.get("x-cairn-token").map(String::as_str) != Some(st.token.as_str()) {
-        return Response::error(403, "missing or wrong X-Cairn-Token");
+        return Err(Response::error(403, "missing or wrong X-Cairn-Token"));
     }
     if !req
         .headers
         .get("content-type")
         .is_some_and(|c| c.starts_with("application/json"))
     {
-        return Response::error(415, "send application/json");
+        return Err(Response::error(415, "send application/json"));
+    }
+    Ok(())
+}
+
+fn tool(store: &mut Store, st: &mut UiState, req: &Request, name: &str) -> Response {
+    if let Err(r) = check_write(st, req) {
+        return r;
     }
     if !matches!(name, "remember" | "supersede" | "confirm" | "forget") {
         return Response::error(404, format!("no tool `{name}`"));
@@ -346,7 +360,94 @@ fn tool(store: &mut Store, st: &mut UiState, req: &Request, name: &str) -> Respo
     }
 }
 
+/// Attention actions: `run` (start an agent on an item), `dismiss`, `cancel` (a job).
+fn action(store: &mut Store, st: &mut UiState, req: &Request, name: &str) -> Response {
+    if let Err(r) = check_write(st, req) {
+        return r;
+    }
+    let args: Value = match serde_json::from_slice(&req.body) {
+        Ok(v) => v,
+        Err(e) => return Response::error(400, format!("invalid JSON: {e}")),
+    };
+    let key = args.get("key").and_then(Value::as_str).unwrap_or("");
+    let r: Result<Value> = (|| match name {
+        "run" => {
+            let item = crate::attention::items(store)?
+                .into_iter()
+                .find(|i| i.key == key)
+                .ok_or("that item no longer needs attention")?;
+            let id = crate::jobs::enqueue(store, &item)?;
+            Ok(json!({"text": format!("Job #{id} queued"), "job": id}))
+        }
+        "dismiss" => match crate::attention::dismiss(store, key)? {
+            true => Ok(json!({"text": "Dismissed until it changes"})),
+            false => Err("that item no longer needs attention".into()),
+        },
+        "refresh_focuses" => {
+            let id = crate::jobs::queue_focus_refresh(store)?;
+            Ok(json!({"text": format!("Job #{id} queued: refreshing focuses"), "job": id}))
+        }
+        "cancel" => {
+            let id = args.get("job").and_then(Value::as_i64).unwrap_or(0);
+            match crate::jobs::cancel(store, id)? {
+                true => Ok(json!({"text": format!("Job #{id} canceled")})),
+                false => Err(format!("job #{id} isn't queued or running").into()),
+            }
+        }
+        _ => Err(format!("no action `{name}`").into()),
+    })();
+    match r {
+        Ok(v) => {
+            st.writes += 1;
+            Response::json(200, v)
+        }
+        Err(e) => Response::error(422, e.to_string()),
+    }
+}
+
 // ---------------------------------------------------------------- endpoints
+
+/// What needs attention (optionally within a project), and recent agent jobs.
+fn attention(store: &Store, q: &HashMap<String, String>) -> Result<Value> {
+    let scope: Option<HashSet<String>> = project_scope(store, q)?.map(|v| v.into_iter().collect());
+    let items: Vec<Value> = crate::attention::items(store)?
+        .into_iter()
+        .filter(|i| scope.as_ref().is_none_or(|s| s.contains(&i.entity)))
+        .map(|i| json!(i))
+        .collect();
+    let jobs: Vec<Value> = crate::jobs::list(store, 30)?
+        .into_iter()
+        .filter(|j| scope.as_ref().is_none_or(|s| s.contains(&j.entity)))
+        .map(|j| json!(j))
+        .collect();
+    Ok(json!({"items": items, "jobs": jobs}))
+}
+
+/// One job with its prompt and the end of its log.
+fn job_detail(store: &Store, q: &HashMap<String, String>) -> Result<Value> {
+    let id: i64 = q
+        .get("id")
+        .and_then(|v| v.parse().ok())
+        .ok_or("pass ?id=")?;
+    let job = crate::jobs::get(store, id)?.ok_or_else(|| format!("no job #{id}"))?;
+    let prompt: String =
+        store
+            .conn
+            .query_row("SELECT prompt FROM jobs WHERE id = ?1", [id], |r| r.get(0))?;
+    let log = job
+        .log_path
+        .as_deref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|t| {
+            let start = t.len().saturating_sub(20_000);
+            let start = (start..t.len())
+                .find(|i| t.is_char_boundary(*i))
+                .unwrap_or(0);
+            t[start..].to_string()
+        })
+        .unwrap_or_default();
+    Ok(json!({"job": job, "prompt": prompt, "log": log}))
+}
 
 fn version(store: &Store, st: &UiState) -> Result<Value> {
     let dv: i64 = store
@@ -622,7 +723,9 @@ fn projects(store: &Store) -> Result<Value> {
             json!({"id": id, "name": name(&id)?, "teams": teams, "entities": scope.len()})
         }
     };
-    Ok(json!({"projects": list, "unassigned": unassigned, "none": NO_PROJECT, "me": me, "mine": MINE}))
+    Ok(
+        json!({"projects": list, "unassigned": unassigned, "none": NO_PROJECT, "me": me, "mine": MINE}),
+    )
 }
 
 // ---------------------------------------------------------------- profile
@@ -635,7 +738,10 @@ const TEAM_TYPES: &[&str] = &["team", "squad", "group"];
 /// The person entity for whoever runs cairn: `$CAIRN_ME` (an id, name or alias),
 /// else the project's git `user.name`, then `user.email`, matched to a person.
 fn me(store: &Store) -> Result<Option<String>> {
-    let names: Vec<String> = match std::env::var("CAIRN_ME").ok().filter(|v| !v.trim().is_empty()) {
+    let names: Vec<String> = match std::env::var("CAIRN_ME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    {
         Some(v) => vec![v],
         None => ["user.name", "user.email"]
             .iter()
@@ -939,44 +1045,35 @@ fn search_api(store: &Store, q: &HashMap<String, String>) -> Result<Value> {
     Ok(json!({"results": results, "notes": hits.notes, "suggestions": hits.suggestions}))
 }
 
-/// Entity type for tracker issues (Linear, Jira…), linked `part_of` their project.
-pub const ISSUE_TYPE: &str = "issue";
+/// Entity types that are units of work on the timeline.
+const WORK_TYPES: &[&str] = &["task", "issue", "milestone", "pr", crate::pr::PR_TYPE];
 
-/// A project's issues and the `blocks` edges between them, for the dependency view.
-/// An issue's state is the first ` · ` part of its summary, like pull requests.
-fn issues(store: &Store, q: &HashMap<String, String>) -> Result<Value> {
-    let raw = q.get("project").map(|p| p.trim()).unwrap_or("");
-    let project = store
-        .resolve(raw)?
-        .ok_or_else(|| format!("unknown project `{raw}`"))?;
+/// Work for the timeline: tasks, issues and PRs in scope, everything below them, and
+/// whatever blocks them from anywhere (another team's PR, say), plus the `deps`
+/// between them (`src` must finish before `dst`) and the lane each item runs in.
+/// A lane is the item's parent task, else the task itself, else its project, else
+/// its repo or tracker team. Without `project=`, all work.
+fn timeline(store: &Store, q: &HashMap<String, String>) -> Result<Value> {
     let conn = &store.conn;
-    let mut url = conn.prepare_cached(
-        "SELECT alias FROM aliases WHERE node_id = ?1 AND alias LIKE 'http%' LIMIT 1",
-    )?;
-    let mut list = Vec::new();
-    let mut ids = HashSet::new();
-    let rows: Vec<(String, String, Option<String>)> = conn
-        .prepare_cached(
-            "SELECT n.id, n.name, n.summary FROM nodes n JOIN edges e ON e.src = n.id
-             WHERE n.type = ?1 AND e.rel = 'part_of' AND e.dst = ?2 AND e.valid_to IS NULL
-             ORDER BY n.id",
-        )?
-        .query_map([ISSUE_TYPE, project.as_str()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?
-        .collect::<std::result::Result<_, _>>()?;
-    for (id, name, summary) in rows {
-        let state = summary
-            .as_deref()
-            .map(|s| s.split(" · ").next().unwrap_or(s).trim().to_string());
-        let link: Option<String> = url.query_row([&id], |r| r.get(0)).optional()?;
-        list.push(json!({"id": id, "name": name, "state": state, "summary": summary, "url": link}));
-        ids.insert(id);
+    let marks = WORK_TYPES.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let mut work: HashMap<String, (String, String, Option<String>, i64)> = HashMap::new();
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, name, lower(type), summary, updated_at FROM nodes WHERE lower(type) IN ({marks})"
+    ))?;
+    for row in stmt.query_map(rusqlite::params_from_iter(WORK_TYPES), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?),
+        ))
+    })? {
+        let (id, v) = row?;
+        work.insert(id, v);
     }
-    let mut blocks = Vec::new();
-    let mut parents = Vec::new();
+    let mut parents: HashMap<String, Vec<String>> = HashMap::new();
+    let mut deps: Vec<(String, String)> = Vec::new();
     let mut stmt = conn.prepare_cached(
-        "SELECT src, rel, dst FROM edges WHERE rel IN ('blocks', 'subtask_of') AND valid_to IS NULL",
+        "SELECT src, rel, dst FROM edges WHERE valid_to IS NULL
+         AND rel IN ('blocks', 'depends_on', 'part_of', 'subtask_of') ORDER BY id",
     )?;
     for row in stmt.query_map([], |r| {
         Ok((
@@ -986,16 +1083,240 @@ fn issues(store: &Store, q: &HashMap<String, String>) -> Result<Value> {
         ))
     })? {
         let (src, rel, dst) = row?;
-        if ids.contains(&src) && ids.contains(&dst) {
-            let e = json!({"src": src, "dst": dst});
-            if rel == "blocks" {
-                blocks.push(e)
-            } else {
-                parents.push(e)
-            }
+        match rel.as_str() {
+            "blocks" => deps.push((src, dst)),
+            "depends_on" => deps.push((dst, src)),
+            _ => parents.entry(src).or_default().push(dst),
         }
     }
-    Ok(json!({"project": project, "issues": list, "blocks": blocks, "parents": parents}))
+    deps.retain(|(a, b)| a != b && work.contains_key(a) && work.contains_key(b));
+
+    let mut ids: HashSet<String> = match project_scope(store, q)? {
+        None => work.keys().cloned().collect(),
+        Some(scope) => {
+            let mut set: HashSet<String> = scope.into_iter().collect();
+            loop {
+                let below: Vec<String> = parents
+                    .iter()
+                    .filter(|(c, ps)| {
+                        work.contains_key(*c)
+                            && !set.contains(*c)
+                            && ps.iter().any(|p| set.contains(p))
+                    })
+                    .map(|(c, _)| c.clone())
+                    .collect();
+                if below.is_empty() {
+                    break;
+                }
+                set.extend(below);
+            }
+            set.retain(|id| work.contains_key(id));
+            // Blockers from anywhere, and what blocks them.
+            loop {
+                let blockers: Vec<String> = deps
+                    .iter()
+                    .filter(|(a, b)| set.contains(b) && !set.contains(a))
+                    .map(|(a, _)| a.clone())
+                    .collect();
+                if blockers.is_empty() {
+                    break;
+                }
+                set.extend(blockers);
+            }
+            set
+        }
+    };
+    ids.retain(|id| work.contains_key(id));
+    deps.retain(|(a, b)| ids.contains(a) && ids.contains(b));
+
+    let is_task = |id: &str| {
+        matches!(
+            work.get(id).map(|w| w.1.as_str()),
+            Some("task" | "milestone")
+        )
+    };
+    let work_parent = |id: &str| -> Option<String> {
+        parents
+            .get(id)?
+            .iter()
+            .find(|p| work.contains_key(*p) && *p != id)
+            .cloned()
+    };
+    let lane_of = |id: &str| -> String {
+        let mut cur = id.to_string();
+        for _ in 0..8 {
+            match work_parent(&cur) {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        if is_task(&cur) {
+            return cur;
+        }
+        if let Some(p) = parents.get(&cur).and_then(|ps| ps.first()) {
+            return p.clone();
+        }
+        // pr:dashboard-123, pr:owner/repo#12 -> repo; issue:con-12 -> team key.
+        let bare = cur.split_once(':').map_or(cur.as_str(), |(_, b)| b);
+        let bare = bare.rsplit('/').next().unwrap_or(bare);
+        let group = bare
+            .trim_end_matches(|c: char| c.is_ascii_digit())
+            .trim_end_matches(['-', '#']);
+        format!("~{}", if group.is_empty() { bare } else { group })
+    };
+
+    let mut url = conn.prepare_cached(
+        "SELECT alias FROM aliases WHERE node_id = ?1 AND alias LIKE 'http%' LIMIT 1",
+    )?;
+    let mut name_of = conn.prepare_cached("SELECT name FROM nodes WHERE id = ?1")?;
+    // The latest hand-written fact: usually where the work stands or what's next.
+    let mut last_note = conn.prepare_cached(
+        "SELECT text FROM observations WHERE node_id = ?1 AND valid_to IS NULL
+         AND text NOT LIKE 'State: %' AND text NOT LIKE 'Checks: %' ORDER BY created_at DESC, id DESC LIMIT 1",
+    )?;
+    let mut ordered: Vec<&String> = ids.iter().collect();
+    ordered.sort();
+    let mut items = Vec::new();
+    let mut lanes: Vec<String> = Vec::new();
+    for id in ordered {
+        let (name, ty, summary, updated) = &work[id];
+        let state = if ty == "pr" || ty == crate::pr::PR_TYPE {
+            pr_state(store, id)?
+        } else {
+            summary
+                .as_deref()
+                .map(|s| s.split(" · ").next().unwrap_or(s).trim())
+                .filter(|s| s.len() <= 24)
+                .map(str::to_string)
+        };
+        let lane = lane_of(id);
+        if !lanes.contains(&lane) {
+            lanes.push(lane.clone());
+        }
+        let link: Option<String> = url.query_row([id], |r| r.get(0)).optional()?;
+        let note: Option<String> = last_note.query_row([id], |r| r.get(0)).optional()?;
+        items.push(
+            json!({"id": id, "name": name, "type": ty, "state": state, "summary": summary,
+            "url": link, "updated_at": updated, "lane": lane, "parent": work_parent(id), "note": note}),
+        );
+    }
+    let mut lane_list = Vec::new();
+    for l in lanes {
+        let name = match l.strip_prefix('~') {
+            Some(g) => g.to_string(),
+            None => name_of
+                .query_row([&l], |r| r.get(0))
+                .optional()?
+                .unwrap_or_else(|| l.clone()),
+        };
+        lane_list.push(json!({"id": l, "name": name}));
+    }
+    let deps: Vec<Value> = deps
+        .iter()
+        .map(|(a, b)| json!({"src": a, "dst": b}))
+        .collect();
+    Ok(json!({"items": items, "deps": deps, "lanes": lane_list}))
+}
+
+/// Focuses: the threads of work going on now, each boiled down to its `Status:`,
+/// `Next:` and `Blocked:` facts plus the work linked to it (`part_of`), newest first.
+/// The focus agent job writes them (see `jobs::queue_focus_refresh`).
+fn focuses(store: &Store) -> Result<Value> {
+    let conn = &store.conn;
+    let mut facts = conn.prepare_cached(
+        "SELECT id, text, created_at FROM observations WHERE node_id = ?1 AND valid_to IS NULL
+         ORDER BY created_at DESC, id DESC",
+    )?;
+    let mut members = conn.prepare_cached(
+        "SELECT n.id, n.name, lower(n.type), n.summary, n.updated_at FROM edges e JOIN nodes n ON n.id = e.src
+         WHERE e.dst = ?1 AND e.rel = 'part_of' AND e.valid_to IS NULL ORDER BY n.updated_at DESC",
+    )?;
+    let mut url = conn.prepare_cached(
+        "SELECT alias FROM aliases WHERE node_id = ?1 AND alias LIKE 'http%' LIMIT 1",
+    )?;
+    let ids: Vec<(String, String, Option<String>, i64)> = conn
+        .prepare_cached(
+            "SELECT id, name, summary, updated_at FROM nodes WHERE lower(type) = 'focus' ORDER BY updated_at DESC",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    let mut out = Vec::new();
+    for (id, name, summary, updated) in ids {
+        let (mut status, mut next, mut blocked, mut notes) = (None, None, Vec::new(), Vec::new());
+        for row in facts.query_map([&id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })? {
+            let (fid, text, at) = row?;
+            let f = |t: &str| json!({"id": fid, "text": t.trim(), "at": at});
+            if let Some(t) = text.strip_prefix("Status:") {
+                status.get_or_insert(f(t));
+            } else if let Some(t) = text.strip_prefix("Next:") {
+                next.get_or_insert(f(t));
+            } else if let Some(t) = text.strip_prefix("Blocked:") {
+                blocked.push(f(t));
+            } else {
+                notes.push(f(&text));
+            }
+        }
+        let mut work = Vec::new();
+        for row in members.query_map([&id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })? {
+            let (mid, mname, ty, msum, mupd) = row?;
+            let state = if ty == "pr" || ty == crate::pr::PR_TYPE {
+                pr_state(store, &mid)?
+            } else {
+                msum.as_deref()
+                    .map(|s| s.split(" · ").next().unwrap_or(s).trim().to_string())
+                    .filter(|s| s.len() <= 24)
+            };
+            let link: Option<String> = url.query_row([&mid], |r| r.get(0)).optional()?;
+            work.push(json!({"id": mid, "name": mname, "type": ty, "state": state, "url": link, "updated_at": mupd}));
+        }
+        notes.truncate(3);
+        out.push(
+            json!({"id": id, "name": name, "summary": summary, "updated_at": updated,
+            "status": status, "next": next, "blocked": blocked, "notes": notes, "work": work}),
+        );
+    }
+    let job = crate::jobs::last_focus_job(store)?;
+    Ok(json!({"focuses": out, "job": job}))
+}
+
+/// A PR's state: its synced `State:` fact, else a hand-written fact that says it merged
+/// or closed. `None` means still open as far as memory knows.
+fn pr_state(store: &Store, id: &str) -> Result<Option<String>> {
+    if let Some(s) = crate::pr::current_state(store, id)? {
+        return Ok(Some(s.label().to_string()));
+    }
+    // shortcut: guesses from free-text facts, until every PR carries a synced State: fact.
+    let facts: Vec<String> = store
+        .conn
+        .prepare_cached(
+            "SELECT lower(text) FROM observations WHERE node_id = ?1 AND valid_to IS NULL",
+        )?
+        .query_map([id], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    for f in &facts {
+        let head: String = f.chars().take(60).collect();
+        if head.starts_with("merged") || head.contains(": merged") {
+            return Ok(Some("merged".into()));
+        }
+        if head.starts_with("closed") {
+            return Ok(Some("closed".into()));
+        }
+    }
+    Ok(None)
 }
 
 fn overview(store: &Store, q: &HashMap<String, String>) -> Result<Value> {

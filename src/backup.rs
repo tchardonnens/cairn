@@ -448,6 +448,12 @@ fn parse_stamp(s: &str) -> Option<i64> {
     Some(days * 86400 + n(9, 11)? * 3600 + n(11, 13)? * 60 + n(13, 15)?)
 }
 
+/// `2026-11-02` for a Unix time (UTC).
+pub(crate) fn day_string(t: i64) -> String {
+    let (y, m, d) = civil(t.div_euclid(86400));
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
 /// Days since 1970-01-01 -> (year, month, day). Howard Hinnant's algorithm.
 fn civil(z: i64) -> (i64, i64, i64) {
     let z = z + 719468;
@@ -461,7 +467,7 @@ fn civil(z: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;

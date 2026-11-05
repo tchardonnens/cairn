@@ -14,6 +14,7 @@ struct Client {
 impl Client {
     fn start(db: &std::path::Path) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_cairn"));
+        cmd.env("XDG_CONFIG_HOME", "/nonexistent-cairn-test-config");
         cmd.env("CAIRN_DB", db);
         Self::spawn(cmd)
     }
@@ -115,7 +116,14 @@ fn full_protocol_roundtrip() {
         .collect();
     assert_eq!(
         names,
-        ["recall", "remember", "supersede", "confirm", "forget"]
+        [
+            "recall",
+            "remember",
+            "supersede",
+            "confirm",
+            "next",
+            "forget"
+        ]
     );
 
     let (msg, err) = c.call("remember", json!({
@@ -163,6 +171,7 @@ fn full_protocol_roundtrip() {
 
 fn run_hook(db: &std::path::Path, dir: &std::path::Path, brief: Option<&str>) -> String {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cairn"));
+    cmd.env("XDG_CONFIG_HOME", "/nonexistent-cairn-test-config");
     cmd.args(["hook", "session-start"])
         .env("CAIRN_DB", db)
         .env("CLAUDE_PROJECT_DIR", dir)
@@ -247,6 +256,7 @@ fn recall_tool_accepts_modes_and_filters() {
 /// A command for `cairn serve` with no location hints, started from `cwd`.
 fn bare_command(cwd: &std::path::Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cairn"));
+    cmd.env("XDG_CONFIG_HOME", "/nonexistent-cairn-test-config");
     cmd.current_dir(cwd)
         .env_remove("CAIRN_DB")
         .env_remove("CAIRN_PROJECT_DIR")
@@ -323,6 +333,7 @@ fn hosted_command(host_cwd: &std::path::Path, plugin: &std::path::Path) -> Comma
         .env_remove("CAIRN_DB")
         .env_remove("CAIRN_PROJECT_DIR")
         .env_remove("CLAUDE_PROJECT_DIR")
+        .env("XDG_CONFIG_HOME", "/nonexistent-cairn-test-config")
         .env_remove("XDG_DATA_HOME")
         .env("CAIRN_PLUGIN_DIR", plugin)
         .env("CAIRN_EXE", env!("CARGO_BIN_EXE_cairn"))
@@ -383,6 +394,7 @@ fn survives_a_closed_stderr() {
     // (println!/eprintln! panic on a broken pipe).
     let tmp = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_cairn"))
+        .env("XDG_CONFIG_HOME", "/nonexistent-cairn-test-config")
         .arg("serve")
         .env("CAIRN_DB", tmp.path().join("g.db"))
         .env("CAIRN_EMBED", "local")

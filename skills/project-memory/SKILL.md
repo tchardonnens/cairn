@@ -42,6 +42,10 @@ Conventions:
 - **Always pass `source`** for facts derived from code or docs: `src/auth/mint.rs`, `src/auth/mint.rs:42`, or a URL. When that file changes in a later commit, the fact is flagged ⚠ stale automatically.
 - Give new entities a `type` and one-line `summary`. Use `pinned: true` sparingly, for the handful of things that should always rank first.
 
+## Focuses
+
+A focus (`focus:<slug>`, type `focus`) is one thread of work the user is driving now. When your work belongs to one, link its task, PR or issue with `part_of` -> the focus, and if its state changed, `supersede` the focus's `Status:`, `Next:` or `Blocked: <what> (<owner>)` fact. Keep one `Status:` and one `Next:` per focus. Details go on the work entities, not on the focus. `recall` with `filter: {"type": "focus"}` lists them.
+
 ## Keeping it correct
 
 - A fact changed? `supersede` it by `#id` with `new_text`. Don't add a contradicting fact next to it.

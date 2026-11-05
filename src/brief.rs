@@ -78,6 +78,27 @@ pub fn brief(store: &Store, budget_tokens: usize) -> Result<String> {
         }
     }
 
+    // What needs doing, so a session can offer to pick it up.
+    if let Ok(items) = crate::attention::items(store)
+        && !items.is_empty()
+    {
+        let _ = writeln!(
+            out,
+            "\n## Needs attention ({}; `next` lists them with prompts)",
+            items.len()
+        );
+        for i in items.iter().take(5) {
+            let _ = writeln!(
+                out,
+                "- {} · {} `{}`: {}",
+                i.label,
+                i.name,
+                i.entity,
+                i.reason.chars().take(160).collect::<String>()
+            );
+        }
+    }
+
     // Candidate set stays bounded however large the graph gets.
     let mut stmt = conn.prepare_cached(
         "SELECT id, name, type, summary, pinned, access_count, updated_at,

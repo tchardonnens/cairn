@@ -47,6 +47,17 @@ async function tool(name, args) {
   return j.text;
 }
 
+async function postAction(name, args) {
+  const r = await fetch('/api/action/' + name, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Cairn-Token': TOKEN },
+    body: JSON.stringify(args),
+  });
+  const j = await r.json().catch(() => ({ error: r.statusText }));
+  if (!r.ok || j.error) throw new Error(j.error || r.statusText);
+  return j.text;
+}
+
 function hash(s) {
   let x = 2166136261;
   for (let i = 0; i < s.length; i++) { x ^= s.charCodeAt(i); x = Math.imul(x, 16777619); }
@@ -130,15 +141,15 @@ const UI = {
   query: '',
   focus: null,        // id whose neighborhood is shown, or null for the whole graph
   keep: new Set(),    // ids to keep loaded (search results, selection)
-  hidden: new Set(JSON.parse(readSaved('cairn.hidden') || '["issue","pull_request"]')), // hidden types; issues and PRs live in the Issues tab
+  hidden: new Set(JSON.parse(readSaved('cairn.hidden') || '["issue","pull_request"]')), // hidden types; issues and PRs live on the Timeline
   stats: null,
   version: null,
   editing: null,      // what form is open in the panel
   sections: {},       // open/closed state of collapsible panel sections
   projects: null,     // project entities the map can be narrowed to
   project: readSaved('cairn.project'), // chosen project id, '' for the whole map, null until chosen (then: my view)
-  tab: readSaved('cairn.tab') || 'map', // 'map' or 'issues' (issues only with a project chosen)
-  issues: null,       // /api/issues for the chosen project
+  tab: readSaved('cairn.tab') || 'timeline', // 'timeline' or 'map'
+  timeline: null,     // /api/timeline for the chosen project
   showDone: false,
 };
 
@@ -981,7 +992,7 @@ function renderPanel() {
 /** Narrow the map to one project's entities ('' = whole map). */
 function setProject(id, reload = true) {
   UI.project = id;
-  UI.issues = null;
+  UI.timeline = null;
   try { localStorage.setItem('cairn.project', id); } catch { /* storage unavailable */ }
   if (!reload) return;
   UI.focus = null; $('#focus').hidden = true;
@@ -1022,10 +1033,11 @@ function entityButton(id, name, type) {
 /** A section that folds away. Its open state survives re-renders and reloads. */
 function collapsible(key, heading, ...body) {
   const storeKey = 'cairn.open.' + key;
+  const closed = typeof body[0] === 'boolean' ? !body.shift() : false; // optional leading `open` default
   if (!(key in UI.sections)) {
     let saved = null;
     try { saved = localStorage.getItem(storeKey); } catch { /* storage unavailable */ }
-    UI.sections[key] = saved !== '0';
+    UI.sections[key] = saved === null ? !closed : saved !== '0';
   }
   const el = h('details', { class: 'fold', open: UI.sections[key] }, h('summary', null, heading), ...body);
   el.addEventListener('toggle', () => {
@@ -1315,7 +1327,7 @@ function overviewView() {
     } else out.push(h('p', { class: 'muted small' }, cur.none
       ? `${plural(cur.entities, 'entity', 'entities')} linked to no project.`
       : `The project and the ${plural(cur.entities - 1, 'entity', 'entities')} directly linked to it.`));
-    if (!cur.none && !cur.mine) out.push(issueProgress());
+    if (!cur.none && !cur.mine) out.push(workProgress());
     if (!cur.none && !cur.mine) out.push(h('div', { class: 'actions' },
       h('button', { type: 'button', class: 'btn', onclick: () => select(cur.id) }, 'Open project entity'),
       h('button', { type: 'button', class: 'btn', onclick: () => setProject('') }, 'Show all projects')));
@@ -1329,6 +1341,7 @@ function overviewView() {
   }
   if (!cur) out.push(h('div', { class: 'actions' },
     h('button', { type: 'button', class: 'btn', onclick: () => { UI.editing = 'entity:new'; renderPanel(); } }, 'Add entity')));
+  if (attentionData) out.push(...attentionView(attentionData));
   const ov = overviewData;
   if (ov && ov.stale.length) {
     out.push(h('h3', null, 'Worth checking', h('span', { class: 'n' }, ov.stale.length)));
@@ -1362,6 +1375,76 @@ function overviewView() {
   return out;
 }
 
+// ------------------------------------------------------------------ home: needs attention
+
+const SEVERITY = ['Act now', 'Soon', 'Worth knowing'];
+const JOB_LIVE = new Set(['queued', 'running']);
+
+/** What needs doing, with one-click agent runs, and the agent jobs started from it. */
+function attentionView(A) {
+  const out = [];
+  const liveJob = new Map(A.jobs.filter((j) => JOB_LIVE.has(j.state)).map((j) => [j.key, j]));
+  if (!A.items.length) {
+    out.push(h('h3', null, 'Needs attention'), h('p', { class: 'muted small' }, 'Nothing right now: no failing CI, conflicts, pending reviews or stalled work in memory.'));
+  } else {
+    out.push(h('h3', null, 'Needs attention', h('span', { class: 'n' }, A.items.length)));
+    const ul = h('ul', { class: 'list attention' });
+    for (const it of A.items) {
+      const job = liveJob.get(it.key);
+      const buttons = [];
+      if (it.runnable) {
+        buttons.push(job
+          ? h('span', { class: 'job-chip', 'data-state': job.state }, `Agent ${job.state}`)
+          : h('button', { type: 'button', class: 'btn primary small', onclick: () => act(() => postAction('run', { key: it.key }), 'Agent job queued') }, 'Run agent'));
+        buttons.push(h('button', { type: 'button', class: 'link small', onclick: () => copyText(it.prompt, 'Prompt copied') }, 'Copy prompt'));
+      }
+      buttons.push(h('button', { type: 'button', class: 'link small', onclick: () => act(() => postAction('dismiss', { key: it.key }), 'Dismissed until it changes') }, 'Dismiss'));
+      ul.append(h('li', { class: 'att', 'data-sev': it.severity },
+        h('div', { class: 'att-head' },
+          h('span', { class: 'att-kind', title: SEVERITY[it.severity] }, it.label),
+          entityButton(it.entity, it.name),
+          it.url ? linkChip(it.url) : null),
+        h('p', { class: 'att-reason' }, linkify(it.reason)),
+        h('div', { class: 'actions tight' }, ...buttons)));
+    }
+    out.push(ul);
+  }
+  if (A.jobs.length) {
+    const ul = h('ul', { class: 'list' });
+    for (const j of A.jobs.slice(0, 10)) {
+      ul.append(h('li', { class: 'rel job' },
+        h('span', { class: 'job-chip', 'data-state': j.state }, j.state),
+        h('button', { type: 'button', class: 'link', onclick: () => showJob(j.id) }, `#${j.id} ${j.kind.replace(/_/g, ' ')}`),
+        entityButton(j.entity, j.entity),
+        h('span', { class: 'verb small when' }, ago(j.finished_at || j.started_at || j.created_at)),
+        JOB_LIVE.has(j.state)
+          ? h('button', { type: 'button', class: 'link small', onclick: () => act(() => postAction('cancel', { job: j.id }), 'Job canceled') }, 'Cancel')
+          : null));
+    }
+    out.push(collapsible('jobs', h('h3', null, 'Agent jobs', h('span', { class: 'n' }, A.jobs.filter((j) => JOB_LIVE.has(j.state)).length || A.jobs.length)), ul));
+  }
+  return out;
+}
+
+async function copyText(text, done) {
+  try { await navigator.clipboard.writeText(text); toast(done); } catch { toast('Copy failed: clipboard unavailable', true); }
+}
+
+/** A job's prompt and log, in a dialog. */
+async function showJob(id) {
+  let d;
+  try { d = await api('/api/job?id=' + id); } catch (e) { toast(e.message, true); return; }
+  const dlg = h('dialog', { class: 'job-dialog' },
+    h('h2', null, `Job #${d.job.id} · ${d.job.state}`),
+    h('p', { class: 'muted small' }, 'In ', h('code', null, d.job.cwd), d.job.log_path ? [' · log ', h('code', null, d.job.log_path)] : null),
+    h('h3', null, 'Prompt'), h('pre', { class: 'job-pre' }, d.prompt),
+    h('h3', null, 'Output'), h('pre', { class: 'job-pre' }, d.log || '(nothing yet)'),
+    h('div', { class: 'actions' }, h('button', { type: 'button', class: 'btn', onclick: () => dlg.close() }, 'Close')));
+  dlg.addEventListener('close', () => dlg.remove());
+  document.body.append(dlg);
+  dlg.showModal();
+}
+
 const PR_ORDER = ['in review', 'open', 'draft', 'merged', 'closed'];
 
 /** Tracked pull requests, grouped by state: what's moving first. */
@@ -1381,51 +1464,246 @@ function pullRequests(prs) {
 }
 
 let overviewData = null;
+let attentionData = null;
 /** Full refresh, after edits and live changes: everything, plus the overview lists. */
 async function refresh() {
   if (UI.project == null) await loadProjects(); // the default view depends on who you are
   const ovq = UI.project ? '?project=' + encodeURIComponent(UI.project) : '';
-  const [ov] = await Promise.all([api('/api/overview' + ovq).catch(() => null), refreshCore()]);
+  const [ov, att] = await Promise.all([
+    api('/api/overview' + ovq).catch(() => null),
+    api('/api/attention' + ovq).catch(() => null),
+    refreshCore(),
+  ]);
   overviewData = ov;
+  attentionData = att;
   if (!UI.sel && !UI.search) renderPanel();
-  await loadIssues();
+  await loadTimeline();
 }
 
 
-// ------------------------------------------------------------------ issues
+// ------------------------------------------------------------------ timeline
 
 const CLOSED = /^(done|completed?|canceled|cancelled|duplicate|won'?t do|merged|closed)$/i;
-const ACTIVE = /^(in progress|started|in review)$/i;
-function issueKind(state) {
-  if (!state) return 'todo';
-  return CLOSED.test(state) ? 'closed' : ACTIVE.test(state) ? 'active' : 'todo';
+const ACTIVE = /^(in progress|started|in review|open|draft)$/i;
+const PR_KINDS = new Set(['pr', 'pull_request']);
+
+async function loadTimeline() {
+  const q = UI.project ? '?project=' + encodeURIComponent(UI.project) : '';
+  const [t, f] = await Promise.all([api('/api/timeline' + q).catch(() => null), api('/api/focuses').catch(() => null)]);
+  UI.timeline = t; UI.focuses = f;
+  renderTabs();
+  if (!UI.sel && !UI.search && !UI.editing) renderPanel(); // the overview shows progress
 }
 
-async function loadIssues() {
-  const cur = currentProject();
-  if (!cur || cur.none || cur.mine) { UI.issues = null; renderTabs(); return; }
-  try { UI.issues = await api('/api/issues?project=' + encodeURIComponent(cur.id)); } catch { UI.issues = null; }
-  renderTabs();
-  if (!UI.sel && !UI.search && !UI.editing) renderPanel(); // the overview shows issue progress
+/**
+ * Where everything stands: each item's kind (closed / active / todo), its open
+ * blockers, how urgent it is, the item to work on now and the order after it.
+ */
+function planTimeline(D, A) {
+  const byId = new Map(D.items.map((i) => [i.id, i]));
+  const kids = new Map();
+  for (const i of D.items) if (i.parent && byId.has(i.parent)) (kids.get(i.parent) || kids.set(i.parent, []).get(i.parent)).push(i.id);
+  const kind = new Map();
+  const kindOf = (id, depth = 0) => {
+    if (kind.has(id)) return kind.get(id);
+    const i = byId.get(id);
+    let k = i.state && CLOSED.test(i.state) ? 'closed'
+      : PR_KINDS.has(i.type) || (i.state && ACTIVE.test(i.state)) ? 'active' : null;
+    if (!k) { // a task without a state is as far along as its parts
+      const ks = depth < 8 ? (kids.get(id) || []).map((c) => kindOf(c, depth + 1)) : [];
+      k = ks.length && ks.every((x) => x === 'closed') ? 'closed' : ks.some((x) => x !== 'todo') ? 'active' : 'todo';
+    }
+    kind.set(id, k);
+    return k;
+  };
+  D.items.forEach((i) => kindOf(i.id));
+  const blockers = new Map();
+  for (const e of D.deps) (blockers.get(e.dst) || blockers.set(e.dst, []).get(e.dst)).push(e.src);
+  const waiting = (id) => (blockers.get(id) || []).filter((b) => kind.get(b) !== 'closed');
+  const att = new Map();
+  for (const it of (A && A.items) || []) if (!att.has(it.entity) || it.severity < att.get(it.entity).severity) att.set(it.entity, it);
+  // Lower is sooner: attention items by severity, then work in flight, then ready, then blocked.
+  const score = (id) => {
+    if (kind.get(id) === 'closed') return 99;
+    if (att.has(id)) return att.get(id).severity;
+    if (waiting(id).length) return 6;
+    return kind.get(id) === 'active' ? 3 : 4;
+  };
+  const byUrgency = (a, b) => score(a.id) - score(b.id) || b.updated_at - a.updated_at;
+  const open = D.items.filter((i) => kind.get(i.id) !== 'closed').sort(byUrgency);
+  return { byId, kind, blockers, waiting, att, score, byUrgency, open, focus: open[0] || null };
+}
+
+/** `CON-2738`, `dashboard#62458` or the bare id, and the title without it. */
+function workKey(i) {
+  const m = /^([A-Z][A-Z0-9]*-\d+|[\w.-]+#\d+):?\s*(.*)$/.exec(i.name);
+  if (m && m[2]) return [m[1], m[2]];
+  return [i.id.replace(/^[a-z_]+:/, ''), displayName(i)];
+}
+
+const DONE_STATUS = /^done\b/i;
+
+/** Today: one card per focus (where it stands, what's next, what holds it), and all tracked work folded below. */
+function renderTimeline() {
+  const el = $('#timeline');
+  const F = UI.focuses || { focuses: [], job: null };
+  const live = F.focuses.filter((f) => !(f.status && DONE_STATUS.test(f.status.text)));
+  const done = F.focuses.filter((f) => !live.includes(f));
+  const job = F.job;
+  const running = job && (job.state === 'queued' || job.state === 'running');
+  const refresh = h('button', { type: 'button', class: 'btn small', disabled: running,
+    onclick: () => act(() => postAction('refresh_focuses', {}), 'Refreshing focuses') }, running ? 'Refreshing…' : 'Refresh');
+  const jobLine = job ? h('button', { type: 'button', class: 'link small', onclick: () => showJob(job.id) },
+    running ? `agent ${job.state}` : `${job.state === 'failed' ? 'last refresh failed' : 'refreshed'} ${ago(job.finished_at || job.created_at)}`) : h('span', null, 'never refreshed');
+  const today = new Date().toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' });
+  const blockedN = live.filter((f) => f.blocked.length).length;
+  const out = [h('header', { class: 'today-head' },
+    h('div', null, h('p', { class: 'today-date' }, today), h('h2', null, live.length ? 'What’s going on' : 'No focus yet')),
+    h('div', { class: 'today-tools' },
+      h('p', { class: 'today-sum' },
+        h('span', null, h('b', null, live.length), live.length === 1 ? ' focus' : ' focuses'),
+        h('span', { class: blockedN ? 'warn' : '' }, h('b', null, blockedN), ' blocked'),
+        h('span', { class: 'muted' }, jobLine)),
+      refresh))];
+  if (!live.length) out.push(h('div', { class: 'today-empty' },
+    h('p', { class: 'muted' }, 'Focuses are the threads you’re driving. An agent groups your latest memories into them and checks GitHub, Linear and Slack every few hours. Press Refresh to run it now.')));
+  out.push(h('div', { class: 'focuses' }, ...live.map(focusCard)));
+  if (done.length) out.push(h('section', { class: 'tsec' }, collapsible('today.focus-done', h('h3', { class: 'tsec-head' }, 'Done', h('span', { class: 'n' }, done.length)), h('div', { class: 'focuses' }, ...done.map(focusCard)))));
+  const work = renderWork();
+  if (work) out.push(h('section', { class: 'tsec all-work' }, collapsible('today.work', h('h3', { class: 'tsec-head' }, 'All tracked work', h('span', { class: 'hint' }, 'tickets and pull requests, in order')), false, work)));
+  el.replaceChildren(h('div', { class: 'today' }, ...out));
+}
+
+/** One focus: status, next step, blockers, its work as chips, and how fresh it is. */
+function focusCard(f) {
+  const fresh = Math.max(f.updated_at, f.status ? f.status.at : 0);
+  const open = f.work.filter((w) => !(w.state && CLOSED.test(w.state)));
+  const closed = f.work.length - open.length;
+  const chip = (w) => {
+    const [key] = workKey(w);
+    const k = w.state && CLOSED.test(w.state) ? 'done' : w.state && /draft/i.test(w.state) ? 'draft' : 'active';
+    return h('button', { type: 'button', class: 'wchip', 'data-k': k, onclick: () => select(w.id), title: `${w.name}${w.state ? ' · ' + w.state : ''}` },
+      h('span', { class: 'tkey' }, key), w.state ? h('span', { class: 'wstate' }, w.state.toLowerCase()) : null);
+  };
+  const line = (label, cls, fact) => h('div', { class: 'fline ' + cls },
+    h('span', { class: 'flabel' }, label), h('p', null, linkify(fact.text)));
+  return h('article', { class: 'fcard' + (f.blocked.length ? ' is-blocked' : '') + (UI.sel === f.id ? ' selected' : '') },
+    h('header', { class: 'fcard-head' },
+      h('button', { type: 'button', class: 'fcard-title', onclick: () => select(f.id) }, f.name),
+      h('span', { class: 'meta' }, ago(fresh))),
+    f.status ? h('p', { class: 'fstatus' }, linkify(f.status.text)) : h('p', { class: 'fstatus muted' }, f.summary || 'No status yet.'),
+    f.next ? line('Next', 'next', f.next) : null,
+    ...f.blocked.map((b) => line('Blocked', 'blocked', b)),
+    f.work.length ? h('div', { class: 'fwork' }, ...open.map(chip),
+      closed ? h('span', { class: 'meta' }, `+${closed} done`) : null) : null);
+}
+
+/** All tracked tickets and PRs: the one thing to do now, what's next, what's stuck and on whom. */
+function renderWork() {
+  const D = UI.timeline;
+  if (!D || !D.items.length) return null;
+  const P = planTimeline(D, attentionData);
+  const lane = new Map(D.lanes.map((l) => [l.id, l.name]));
+  const unblocks = new Map();
+  for (const e of D.deps) if (P.kind.get(e.dst) !== 'closed') (unblocks.get(e.src) || unblocks.set(e.src, []).get(e.src)).push(e.dst);
+  const blocked = (i) => P.waiting(i.id).length > 0;
+  // A wait worth watching: work already started, or held by something that is moving or owned elsewhere.
+  const watch = (i) => P.kind.get(i.id) === 'active' || P.att.has(i.id)
+    || P.waiting(i.id).some((b) => P.kind.get(b) === 'active' || P.byId.get(b).lane !== i.lane);
+
+  const focus = null; // the focus cards above say what to do now
+  const rest = P.open;
+  const next = rest.filter((i) => !blocked(i) && (P.kind.get(i.id) === 'active' || P.att.has(i.id))).slice(0, 6);
+  const parked = (i) => /^(backlog|triage|icebox|someday)$/i.test(i.state || '');
+  const ready = rest.filter((i) => !blocked(i) && !next.includes(i) && P.kind.get(i.id) === 'todo' && !parked(i));
+  next.push(...ready.splice(0, Math.max(0, 6 - next.length)));
+  const waiting = rest.filter((i) => blocked(i) && watch(i));
+  const later = rest.filter((i) => !next.includes(i) && !waiting.includes(i));
+  const weekAgo = Date.now() / 1000 - 7 * 86400;
+  const done = D.items.filter((i) => P.kind.get(i.id) === 'closed' && i.updated_at >= weekAgo).sort((a, b) => b.updated_at - a.updated_at);
+
+  const status = (i) => {
+    const k = P.kind.get(i.id);
+    if (k === 'closed') return ['done', i.state || 'done'];
+    if (blocked(i)) return ['blocked', 'blocked'];
+    if (k === 'active') return ['active', i.state || 'in progress'];
+    return ['ready', i.state && !/^(todo|to do)$/i.test(i.state) ? i.state.toLowerCase() : 'ready'];
+  };
+  const pill = (i) => { const [k, t] = status(i); return h('span', { class: 'pill', 'data-k': k }, t.toLowerCase()); };
+  const why = (i) => {
+    if (P.att.has(i.id)) return P.att.get(i.id).reason;
+    const u = unblocks.get(i.id) || [];
+    const keys = u.map((d) => workKey(P.byId.get(d))[0]);
+    if (keys.length) return `Unblocks ${keys.slice(0, 3).join(', ')}${keys.length > 3 ? ` and ${keys.length - 3} more` : ''}`;
+    return null;
+  };
+  // The lane only when it differs from the focus's, so a single-project day isn't the same label on every row.
+  const meta = (i) => [i.lane !== i.id && (!focus || i.lane !== focus.lane) ? lane.get(i.lane) : null, ago(i.updated_at)].filter(Boolean).join(' · ');
+
+  const row = (i, extra) => {
+    const [key, title] = workKey(i);
+    const att = P.att.get(i.id);
+    const reason = why(i);
+    return h('li', { class: 'trow' + (UI.sel === i.id ? ' selected' : '') },
+      h('button', { type: 'button', class: 'trow-main', onclick: () => select(i.id), title: i.summary || i.name },
+        h('span', { class: 'tkey' }, key),
+        h('span', { class: 'ttitle' }, title),
+        att ? h('span', { class: 'flag', 'data-sev': att.severity }, att.label) : null,
+        pill(i)),
+      h('div', { class: 'trow-sub' },
+        reason ? h('span', { class: 'why' }, reason.length > 140 ? reason.slice(0, 139) + '…' : reason) : null,
+        h('span', { class: 'meta' }, meta(i))),
+      extra || null);
+  };
+  const moving = { active: 0, ready: 1, blocked: 2 };
+  const blockersOf = (i) => {
+    const all = P.waiting(i.id).sort((a, b) => moving[status(P.byId.get(a))[0]] - moving[status(P.byId.get(b))[0]]);
+    const shown = all.length > 4 ? all.slice(0, 3) : all;
+    return h('ul', { class: 'blockers' }, ...shown.map((b) => {
+    const bi = P.byId.get(b);
+    const [key, title] = workKey(bi);
+    const other = bi.lane !== i.lane;
+    return h('li', { class: other ? 'other' : '' },
+      h('span', { class: 'elbow', 'aria-hidden': 'true' }),
+      h('span', { class: 'by' }, 'blocked by'),
+      h('button', { type: 'button', class: 'link', onclick: () => select(b), title: bi.name }, h('span', { class: 'tkey' }, key), ' ', title),
+      pill(bi),
+      h('span', { class: 'meta' }, [other ? lane.get(bi.lane) : null, `quiet ${ago(bi.updated_at).replace(' ago', '')}`].filter(Boolean).join(' · ')));
+    }), all.length > shown.length ? h('li', { class: 'more' }, h('button', { type: 'button', class: 'link small', onclick: () => select(i.id) }, `and ${all.length - shown.length} more blockers`)) : null);
+  };
+
+  const section = (key, title, hint, items, body, fold) => {
+    if (!items.length) return null;
+    const head = h('h3', { class: 'tsec-head' }, title, h('span', { class: 'n' }, items.length), hint ? h('span', { class: 'hint' }, hint) : null);
+    const list = h('ul', { class: 'tlist' }, ...body);
+    return fold ? h('section', { class: 'tsec' }, collapsible('today.' + key, head, list)) : h('section', { class: 'tsec' }, head, list);
+  };
+
+  const out = [];
+  out.push(
+    section('next', 'Next', 'in order', next, next.map((i) => row(i))),
+    section('waiting', 'Waiting', 'held by something else', waiting, waiting.map((i) => row(i, blockersOf(i)))),
+    section('later', 'Later', 'not started, or waiting on work that isn’t moving', later, later.map((i) => row(i)), true),
+    section('done', 'Done this week', null, done, done.map((i) => row(i)), true));
+  return h('div', { class: 'work' }, ...out);
 }
 
 /** Project status at a glance: done / in progress / to do, and what can start now. */
-function issueProgress() {
-  const D = UI.issues;
-  if (!D || !D.issues.length) return null;
-  const kind = new Map(D.issues.map((i) => [i.id, issueKind(i.state)]));
+function workProgress() {
+  const D = UI.timeline;
+  if (!D || !D.items.length || !UI.project) return null;
+  const P = planTimeline(D, attentionData);
   const n = { closed: 0, active: 0, todo: 0 };
-  for (const k of kind.values()) n[k]++;
-  const blocked = new Set(D.blocks.filter((e) => kind.get(e.src) !== 'closed').map((e) => e.dst));
-  const ready = D.issues.filter((i) => kind.get(i.id) === 'todo' && !blocked.has(i.id)).length;
-  const total = D.issues.length, pct = (k) => `${(100 * n[k]) / total}%`;
+  for (const k of P.kind.values()) n[k]++;
+  const ready = P.open.filter((i) => P.kind.get(i.id) === 'todo' && !P.waiting(i.id).length).length;
+  const total = D.items.length, pct = (k) => `${(100 * n[k]) / total}%`;
   return h('div', { class: 'progress' },
     h('div', { class: 'bar-track', role: 'img', 'aria-label': `${n.closed} done, ${n.active} in progress, ${n.todo} to do` },
       h('span', { class: 'seg closed', style: { width: pct('closed') } }),
       h('span', { class: 'seg active', style: { width: pct('active') } })),
     h('p', { class: 'small muted' },
       h('strong', null, `${n.closed}/${total} done`), ` · ${n.active} in progress · ${n.todo} to do · `,
-      h('button', { type: 'button', class: 'link small', onclick: () => setTab('issues') }, `${ready} ready to start`)));
+      h('button', { type: 'button', class: 'link small', onclick: () => setTab('timeline') }, `${ready} ready to start`)));
 }
 
 function setTab(tab) {
@@ -1435,129 +1713,16 @@ function setTab(tab) {
 }
 
 function renderTabs() {
-  const has = !!(UI.issues && UI.issues.issues.length);
-  const tab = has ? UI.tab : 'map';
-  $('#tabs').hidden = !has;
+  const tab = UI.tab === 'map' ? 'map' : 'timeline';
+  const open = UI.focuses ? UI.focuses.focuses.filter((f) => !(f.status && DONE_STATUS.test(f.status.text))).length : 0;
   $('#tabMap').setAttribute('aria-selected', String(tab === 'map'));
-  $('#tabIssues').setAttribute('aria-selected', String(tab === 'issues'));
-  $('#tabIssues').textContent = has ? `Issues (${UI.issues.issues.filter((i) => issueKind(i.state) !== 'closed').length} open)` : 'Issues';
-  $('#issues').hidden = tab !== 'issues';
-  if (tab === 'issues') renderIssues();
+  $('#tabTimeline').setAttribute('aria-selected', String(tab === 'timeline'));
+  $('#tabTimeline').textContent = open ? `Today (${open})` : 'Today';
+  $('#timeline').hidden = tab !== 'timeline';
+  if (tab === 'timeline') renderTimeline();
 }
 $('#tabMap').onclick = () => setTab('map');
-$('#tabIssues').onclick = () => setTab('issues');
-
-/**
- * Layer issues by their longest chain of blockers, so every `blocks` arrow points
- * right. Returns Map id -> layer. A cycle (a data error) stops growing after N passes.
- */
-function issueLayers(ids, edges) {
-  const layer = new Map(ids.map((id) => [id, 0]));
-  for (let pass = 0; pass < ids.length; pass++) {
-    let changed = false;
-    for (const e of edges) {
-      const want = layer.get(e.src) + 1;
-      if (want > layer.get(e.dst)) { layer.set(e.dst, want); changed = true; }
-    }
-    if (!changed) break;
-  }
-  return layer;
-}
-
-const CARD_W = 230, CARD_H = 76, GAP_X = 70, GAP_Y = 14, PAD = 20;
-
-function renderIssues() {
-  const el = $('#issues');
-  const D = UI.issues;
-  if (!D) { el.replaceChildren(); return; }
-  const shown = D.issues.filter((i) => UI.showDone || issueKind(i.state) !== 'closed');
-  const byId = new Map(shown.map((i) => [i.id, i]));
-  const edges = D.blocks.filter((e) => byId.has(e.src) && byId.has(e.dst));
-  const linked = new Set(edges.flatMap((e) => [e.src, e.dst]));
-  const graphIds = shown.filter((i) => linked.has(i.id)).map((i) => i.id);
-  const loose = shown.filter((i) => !linked.has(i.id));
-
-  // Columns by layer; order each column by the mean row of its blockers to cut crossings.
-  const layer = issueLayers(graphIds, edges);
-  const cols = [];
-  for (const id of graphIds) (cols[layer.get(id)] ||= []).push(id);
-  const row = new Map();
-  const preds = new Map(graphIds.map((id) => [id, []]));
-  for (const e of edges) preds.get(e.dst).push(e.src);
-  cols.forEach((col, x) => {
-    if (x > 0) {
-      const key = (id) => { const p = preds.get(id).map((q) => row.get(q)).filter((v) => v != null); return p.length ? p.reduce((a, b) => a + b, 0) / p.length : 1e9; };
-      col.sort((a, b) => key(a) - key(b) || a.localeCompare(b));
-    }
-    col.forEach((id, y) => row.set(id, y));
-  });
-  const pos = (id) => [PAD + layer.get(id) * (CARD_W + GAP_X), PAD + row.get(id) * (CARD_H + GAP_Y)];
-  const width = PAD * 2 + cols.length * (CARD_W + GAP_X) - GAP_X;
-  const height = PAD * 2 + Math.max(0, ...cols.map((c) => c.length)) * (CARD_H + GAP_Y) - GAP_Y;
-
-  const NS = 'http://www.w3.org/2000/svg';
-  const svg = document.createElementNS(NS, 'svg');
-  svg.setAttribute('class', 'issue-edges');
-  svg.setAttribute('width', width);
-  svg.setAttribute('height', height);
-  const defs = document.createElementNS(NS, 'defs');
-  const marker = document.createElementNS(NS, 'marker');
-  for (const [k, v] of Object.entries({ id: 'arrow', viewBox: '0 0 10 10', refX: '9', refY: '5', markerWidth: '7', markerHeight: '7', orient: 'auto' })) marker.setAttribute(k, v);
-  const tip = document.createElementNS(NS, 'path');
-  tip.setAttribute('d', 'M0 0L10 5L0 10z');
-  marker.append(tip); defs.append(marker); svg.append(defs);
-  for (const e of edges) {
-    const [x1, y1] = pos(e.src), [x2, y2] = pos(e.dst);
-    const sx = x1 + CARD_W, sy = y1 + CARD_H / 2, tx = x2, ty = y2 + CARD_H / 2, mx = (sx + tx) / 2;
-    const path = document.createElementNS(NS, 'path');
-    path.setAttribute('d', `M${sx} ${sy}C${mx} ${sy} ${mx} ${ty} ${tx - 2} ${ty}`);
-    path.setAttribute('marker-end', 'url(#arrow)');
-    path.dataset.src = e.src; path.dataset.dst = e.dst;
-    svg.append(path);
-  }
-
-  // Ready = to do with every blocker done (blockers may be hidden done issues, so use all of D).
-  const kindOf = new Map(D.issues.map((i) => [i.id, issueKind(i.state)]));
-  const waiting = new Set(D.blocks.filter((e) => kindOf.get(e.src) !== 'closed').map((e) => e.dst));
-  const card = (i, place) => {
-    const kind = issueKind(i.state);
-    const ready = kind === 'todo' && !waiting.has(i.id);
-    const el = h('button', {
-      type: 'button', class: 'issue-card ' + kind + (ready ? ' ready' : ''), 'data-id': i.id, title: ready ? `${i.name} (ready to start)` : i.name,
-      onclick: () => select(i.id),
-      onmouseenter: () => highlightIssue(i.id, true), onmouseleave: () => highlightIssue(i.id, false),
-    },
-      h('span', { class: 'issue-head' }, h('span', { class: 'issue-key' }, i.id.replace(/^issue:/, '').toUpperCase()), h('span', { class: 'issue-state' }, ready ? '● ' : null, i.state || '—')),
-      h('span', { class: 'issue-title' }, i.name.replace(/^[A-Z]+-\d+:?\s*/, '')));
-    if (place) { const [x, y] = place; el.style.left = x + 'px'; el.style.top = y + 'px'; }
-    if (UI.sel === i.id) el.classList.add('selected');
-    return el;
-  };
-
-  const canvasEl = h('div', { class: 'issue-graph', style: { width: width + 'px', height: height + 'px' } }, svg, ...graphIds.map((id) => card(byId.get(id), pos(id))));
-  const closedCount = D.issues.length - D.issues.filter((i) => issueKind(i.state) !== 'closed').length;
-  const toolbar = h('div', { class: 'issue-toolbar' },
-    h('span', { class: 'muted small' }, `${shown.length} issues · ${edges.length} dependencies · arrows point from blocker to blocked · `, h('span', { class: 'ready-key' }, `● ${D.issues.filter((i) => kindOf.get(i.id) === 'todo' && !waiting.has(i.id)).length} ready to start`)),
-    closedCount ? h('label', { class: 'small' }, h('input', { type: 'checkbox', checked: UI.showDone, onchange: (ev) => { UI.showDone = ev.target.checked; renderIssues(); } }), ` Show done (${closedCount})`) : null);
-  const out = [toolbar];
-  if (graphIds.length) out.push(canvasEl);
-  if (loose.length) out.push(h('h3', { class: 'issue-loose-title' }, 'No dependencies', h('span', { class: 'n' }, loose.length)), h('div', { class: 'issue-loose' }, ...loose.map((i) => card(i))));
-  if (!shown.length) out.push(h('p', { class: 'muted' }, 'No open issues.'));
-  el.replaceChildren(...out);
-}
-
-/** Hovering a card lights up its direct blockers and what it blocks. */
-function highlightIssue(id, on) {
-  const el = $('#issues');
-  el.classList.toggle('hovering', on);
-  for (const p of el.querySelectorAll('.issue-edges path[data-src]')) {
-    const hit = on && (p.dataset.src === id || p.dataset.dst === id);
-    p.classList.toggle('hot', hit);
-    if (hit) for (const end of [p.dataset.src, p.dataset.dst]) el.querySelector(`.issue-card[data-id="${CSS.escape(end)}"]`)?.classList.add('near');
-  }
-  if (!on) for (const c of el.querySelectorAll('.issue-card.near')) c.classList.remove('near');
-  else el.querySelector(`.issue-card[data-id="${CSS.escape(id)}"]`)?.classList.add('near');
-}
+$('#tabTimeline').onclick = () => setTab('timeline');
 
 // ------------------------------------------------------------------ panel width
 

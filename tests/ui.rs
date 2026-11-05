@@ -20,8 +20,11 @@ impl Drop for Ui {
 fn start() -> Ui {
     let tmp = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_cairn"))
+        .env("XDG_CONFIG_HOME", "/nonexistent-cairn-test-config")
         .args(["ui", "--port", "0"])
         .env("CAIRN_DB", tmp.path().join("g.db"))
+        .env("CAIRN_FOCUS_EVERY", "off")
+        .env("CAIRN_JOB_CMD", "sleep 30")
         .env("CAIRN_PROJECT_DIR", tmp.path())
         .env("CAIRN_EMBED", "off")
         .stdout(Stdio::piped())
@@ -390,24 +393,27 @@ fn narrows_the_map_to_a_project() {
 }
 
 #[test]
-fn lists_a_projects_issues_with_their_dependencies() {
+fn timeline_lists_work_lanes_and_blockers_from_other_projects() {
     let ui = start();
     let p = ui.port;
     let tok = token(p);
     let body = json!({
         "entities": [
             {"id": "project:a", "name": "Alpha", "type": "project"},
+            {"id": "task:a", "name": "Ship A", "type": "task"},
             {"id": "issue:a-1", "name": "A-1: first", "type": "issue", "summary": "Done · first",
              "aliases": ["https://tracker.example/A-1"]},
             {"id": "issue:a-2", "name": "A-2: second", "type": "issue", "summary": "In Progress"},
-            {"id": "issue:b-1", "name": "B-1: elsewhere", "type": "issue", "summary": "Todo"}
+            {"id": "pr:sas-9", "name": "other team's PR", "type": "pr"},
+            {"id": "issue:z-1", "name": "Z-1: unrelated", "type": "issue", "summary": "Todo"}
         ],
         "relations": [
-            {"from": "issue:a-1", "rel": "part_of", "to": "project:a"},
-            {"from": "issue:a-2", "rel": "part_of", "to": "project:a"},
+            {"from": "task:a", "rel": "part_of", "to": "project:a"},
+            {"from": "issue:a-1", "rel": "part_of", "to": "task:a"},
+            {"from": "issue:a-2", "rel": "part_of", "to": "task:a"},
             {"from": "issue:a-1", "rel": "blocks", "to": "issue:a-2"},
-            // an edge to an issue outside the project is not part of this view
-            {"from": "issue:a-2", "rel": "blocks", "to": "issue:b-1"}
+            // a blocker from outside the project is still on the timeline
+            {"from": "issue:a-2", "rel": "depends_on", "to": "pr:sas-9"}
         ]
     })
     .to_string();
@@ -423,27 +429,51 @@ fn lists_a_projects_issues_with_their_dependencies() {
     );
     assert_eq!(r.status, 200, "{}", r.body);
 
-    let v = http(p, "GET", "/api/issues?project=project:a", &[], "").json();
-    let issues = v["issues"].as_array().unwrap();
-    assert_eq!(issues.len(), 2, "{v}");
-    assert_eq!(issues[0]["id"], "issue:a-1");
-    assert_eq!(issues[0]["state"], "Done");
-    assert_eq!(issues[0]["url"], "https://tracker.example/a-1");
-    assert_eq!(issues[1]["state"], "In Progress");
-    assert_eq!(
-        v["blocks"],
-        json!([{"src": "issue:a-1", "dst": "issue:a-2"}])
+    let v = http(p, "GET", "/api/timeline?project=project:a", &[], "").json();
+    let ids: Vec<&str> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["issue:a-1", "issue:a-2", "pr:sas-9", "task:a"], "{v}");
+    let item = |id: &str| {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(item("issue:a-1")["state"], "Done");
+    assert_eq!(item("issue:a-1")["url"], "https://tracker.example/a-1");
+    assert_eq!(item("issue:a-2")["lane"], "task:a");
+    assert_eq!(item("task:a")["lane"], "task:a");
+    assert_eq!(item("pr:sas-9")["lane"], "~sas");
+    let deps = v["deps"].as_array().unwrap();
+    assert!(
+        deps.contains(&json!({"src": "issue:a-1", "dst": "issue:a-2"})),
+        "{v}"
+    );
+    assert!(
+        deps.contains(&json!({"src": "pr:sas-9", "dst": "issue:a-2"})),
+        "{v}"
     );
     assert_eq!(
-        http(p, "GET", "/api/issues?project=project:nope", &[], "").status,
+        http(p, "GET", "/api/timeline?project=project:nope", &[], "").status,
         422
     );
+    // Without a project: all work.
+    let all = http(p, "GET", "/api/timeline", &[], "").json();
+    assert_eq!(all["items"].as_array().unwrap().len(), 5, "{all}");
 }
 
 #[test]
 fn my_view_is_me_my_team_and_what_it_works_on() {
     let tmp = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_cairn"))
+        .env("XDG_CONFIG_HOME", "/nonexistent-cairn-test-config")
         .args(["ui", "--port", "0"])
         .env("CAIRN_DB", tmp.path().join("g.db"))
         .env("CAIRN_PROJECT_DIR", tmp.path())
@@ -454,9 +484,22 @@ fn my_view_is_me_my_team_and_what_it_works_on() {
         .spawn()
         .unwrap();
     let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
-    let p: u16 = line.trim().rsplit(':').next().unwrap().trim_end_matches('/').parse().unwrap();
-    let ui = Ui { child, port: p, _tmp: tmp };
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let p: u16 = line
+        .trim()
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .trim_end_matches('/')
+        .parse()
+        .unwrap();
+    let ui = Ui {
+        child,
+        port: p,
+        _tmp: tmp,
+    };
     let tok = token(ui.port);
     let body = json!({
         "entities": [
@@ -476,15 +519,96 @@ fn my_view_is_me_my_team_and_what_it_works_on() {
         ]
     })
     .to_string();
-    let r = http(p, "POST", "/api/tool/remember", &[("Content-Type", "application/json"), ("X-Cairn-Token", &tok)], &body);
+    let r = http(
+        p,
+        "POST",
+        "/api/tool/remember",
+        &[
+            ("Content-Type", "application/json"),
+            ("X-Cairn-Token", &tok),
+        ],
+        &body,
+    );
     assert_eq!(r.status, 200, "{}", r.body);
 
     let list = http(p, "GET", "/api/projects", &[], "").json();
     assert_eq!(list["me"]["id"], "person:ada-lovelace", "{list}");
     assert_eq!(list["me"]["teams"][0]["name"], "Core");
-    let g = http(p, "GET", &format!("/api/graph?project={}", list["mine"].as_str().unwrap()), &[], "").json();
-    let mut ids: Vec<&str> = g["nodes"].as_array().unwrap().iter().map(|n| n["id"].as_str().unwrap()).collect();
+    let g = http(
+        p,
+        "GET",
+        &format!("/api/graph?project={}", list["mine"].as_str().unwrap()),
+        &[],
+        "",
+    )
+    .json();
+    let mut ids: Vec<&str> = g["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["id"].as_str().unwrap())
+        .collect();
     ids.sort();
-    assert_eq!(ids, ["issue:m-1", "person:ada-lovelace", "project:mig", "svc:api", "team:core"]);
+    assert_eq!(
+        ids,
+        [
+            "issue:m-1",
+            "person:ada-lovelace",
+            "project:mig",
+            "svc:api",
+            "team:core"
+        ]
+    );
     assert_eq!(list["me"]["entities"], 5);
+}
+
+#[test]
+fn focuses_boil_down_to_status_next_blockers_and_work() {
+    let ui = start();
+    let p = ui.port;
+    let tok = token(p);
+    let body = json!({
+        "entities": [
+            {"id": "focus:mem", "name": "Memory use", "type": "focus"},
+            {"id": "pr:x-1", "name": "x#1 raise limit", "type": "pr"}
+        ],
+        "observations": [
+            {"entity": "focus:mem", "text": "Status: limit raised, janitor drafted"},
+            {"entity": "focus:mem", "text": "Next: roll the pods"},
+            {"entity": "focus:mem", "text": "Blocked: ceremony (Secrets team)"},
+            {"entity": "focus:mem", "text": "a plain finding"}
+        ],
+        "relations": [{"from": "pr:x-1", "rel": "part_of", "to": "focus:mem"}]
+    })
+    .to_string();
+    let hdr = [
+        ("Content-Type", "application/json"),
+        ("X-Cairn-Token", tok.as_str()),
+    ];
+    assert_eq!(
+        http(p, "POST", "/api/tool/remember", &hdr, &body).status,
+        200
+    );
+
+    let v = http(p, "GET", "/api/focuses", &[], "").json();
+    let f = &v["focuses"][0];
+    assert_eq!(f["name"], "Memory use");
+    assert_eq!(f["status"]["text"], "limit raised, janitor drafted");
+    assert_eq!(f["next"]["text"], "roll the pods");
+    assert_eq!(f["blocked"][0]["text"], "ceremony (Secrets team)");
+    assert_eq!(f["notes"][0]["text"], "a plain finding");
+    assert_eq!(f["work"][0]["id"], "pr:x-1");
+    assert!(v["job"].is_null());
+
+    // A manual refresh queues one agent job, and only one at a time.
+    let r = http(p, "POST", "/api/action/refresh_focuses", &hdr, "{}");
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        http(p, "POST", "/api/action/refresh_focuses", &hdr, "{}").status,
+        422
+    );
+    assert_eq!(
+        http(p, "GET", "/api/focuses", &[], "").json()["job"]["kind"],
+        "focus_refresh"
+    );
 }
