@@ -28,19 +28,10 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
-const INDEX_HTML: &str = include_str!("../ui/index.html");
-/// ES modules, loaded by the browser from `main.js`; no build step.
-const MODULES: &[(&str, &str)] = &[
-    ("/main.js", include_str!("../ui/main.js")),
-    ("/core.js", include_str!("../ui/core.js")),
-    ("/data.js", include_str!("../ui/data.js")),
-    ("/map.js", include_str!("../ui/map.js")),
-    ("/panel.js", include_str!("../ui/panel.js")),
-    ("/today.js", include_str!("../ui/today.js")),
-    ("/usage.js", include_str!("../ui/usage.js")),
-    ("/latent.js", include_str!("../ui/latent.js")),
-];
-const APP_CSS: &str = include_str!("../ui/app.css");
+const INDEX_HTML: &str = include_str!("../web/dist/index.html");
+/// The React app, built by `npm --prefix web run build`; `web/dist` is committed.
+const MODULES: &[(&str, &str)] = &[("/app.js", include_str!("../web/dist/app.js"))];
+const APP_CSS: &str = include_str!("../web/dist/app.css");
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -326,6 +317,15 @@ pub fn handle(store: &mut Store, st: &mut UiState, req: &Request) -> Response {
         ("GET", "/api/focuses") => focuses(store),
         ("GET", "/api/attention") => attention(store, &req.query),
         ("GET", "/api/job") => job_detail(store, &req.query),
+        ("GET", "/api/job/progress") => req
+            .query
+            .get("id")
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| "pass ?id=".into())
+            .and_then(|id| {
+                crate::jobs::get(store, id)?.ok_or_else(|| format!("no job #{id}").into())
+            })
+            .map(|j| crate::jobs::progress(&j)),
         ("POST", p) if p.starts_with("/api/action/") => {
             return action(store, st, req, &p["/api/action/".len()..]);
         }

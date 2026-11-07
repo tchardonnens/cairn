@@ -87,7 +87,7 @@ impl Session {
     }
 }
 
-fn home(var: &str, default: &str) -> Option<PathBuf> {
+pub(crate) fn home(var: &str, default: &str) -> Option<PathBuf> {
     std::env::var_os(var)
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(default)))

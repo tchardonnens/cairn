@@ -102,7 +102,7 @@ The page opens on **Today**: one card per *focus*, a thread of work you're drivi
 - **Read-only memory:** the UI can't edit the graph; only agents write, through the MCP tools. Its only writes start, cancel or dismiss agent jobs and focus refreshes.
 - **Watch it live:** changes agents make in other sessions appear within two seconds.
 
-It is one page embedded in the binary, with no build step and no network access. The server listens on 127.0.0.1 only and refuses requests addressed to any other host, which blocks DNS rebinding. Those job actions need a per-run token that only the page itself can read, so other websites can't trigger them. A strict Content-Security-Policy applies, and agent-written text is always rendered as text.
+It is a React app (Vite + TypeScript) in `web/`, built into `web/dist/` and embedded in the binary; it makes no network access beyond the local server. After editing `web/src`, run `npm --prefix web ci && npm --prefix web run build` and commit `web/dist` with the change, so Rust builds need no Node. The server listens on 127.0.0.1 only and refuses requests addressed to any other host, which blocks DNS rebinding. Those job actions need a per-run token that only the page itself can read, so other websites can't trigger them. A strict Content-Security-Policy applies, and agent-written text is always rendered as text.
 
 From the plugins, the launcher works too: `<plugin dir>/scripts/cairn ui`.
 

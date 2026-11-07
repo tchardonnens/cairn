@@ -452,6 +452,144 @@ fn queue_focus_refresh_if_due(store: &Store) -> Result<()> {
     Ok(())
 }
 
+/// Live progress of a job, read from the agent's own session log: Codex prints
+/// `session id: <uuid>` at the top of the job log, and its rollout file
+/// (`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*-<uuid>.jsonl`) records every step.
+pub fn progress(job: &Job) -> serde_json::Value {
+    let session = job.log_path.as_deref().and_then(|p| {
+        let log = std::fs::read_to_string(p).ok()?;
+        let sid = log
+            .lines()
+            .take(40)
+            .find_map(|l| l.strip_prefix("session id: "))?
+            .trim()
+            .to_string();
+        let root = crate::usage::home("CODEX_HOME", ".codex")?.join("sessions");
+        let start = job.started_at.unwrap_or(job.created_at);
+        // Day folders are local dates; a day either side covers any time zone.
+        (-1..=1).find_map(|d| {
+            let day = crate::backup::day_string(start + d * 86400).replace('-', "/");
+            std::fs::read_dir(root.join(day))
+                .ok()?
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.ends_with(&format!("{sid}.jsonl")))
+                })
+        })
+    });
+    let mut v = session
+        .as_deref()
+        .map(session_progress)
+        .unwrap_or_else(|| serde_json::json!({}));
+    let end = job.finished_at.unwrap_or_else(now);
+    v["elapsed"] = (end - job.started_at.unwrap_or(end)).into();
+    // Phase: 0 queued, 1 started, 2 prompt sent, 3 reading memory, 4 checking sources, 5 writing, 6 finished.
+    let flag = |k: &str| v[k].as_bool().unwrap_or(false);
+    let phase = match job.state.as_str() {
+        "queued" => 0,
+        "running" if flag("wrote") => 5,
+        "running" if flag("external") => 4,
+        "running" if flag("recalled") => 3,
+        "running" if flag("prompt_sent") => 2,
+        "running" => 1,
+        _ => 6,
+    };
+    v["phase"] = phase.into();
+    v["job"] = serde_json::json!(job);
+    v
+}
+
+/// Tokens, tool calls and recent activity from a Codex rollout file.
+fn session_progress(path: &Path) -> serde_json::Value {
+    use serde_json::{Value, json};
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let (mut prompt_sent, mut done, mut recalled, mut external, mut wrote) =
+        (false, false, false, false, false);
+    let (mut tokens, mut context, mut window, mut calls) = (0u64, 0u64, 0u64, 0u64);
+    let mut activity: Vec<Value> = Vec::new();
+    for e in text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+    {
+        let p = &e["payload"];
+        let at = &e["timestamp"];
+        match p["type"].as_str().unwrap_or("") {
+            "task_started" => prompt_sent = true,
+            "task_complete" => done = true,
+            "token_count" => {
+                let i = &p["info"];
+                tokens = i["total_token_usage"]["total_tokens"]
+                    .as_u64()
+                    .unwrap_or(tokens);
+                context = i["last_token_usage"]["input_tokens"]
+                    .as_u64()
+                    .unwrap_or(context);
+                window = i["model_context_window"].as_u64().unwrap_or(window);
+            }
+            "function_call" => {
+                calls += 1;
+                let name = p["name"].as_str().unwrap_or("tool");
+                let ns = p["namespace"].as_str().unwrap_or("");
+                let server = ns.strip_prefix("mcp__").or_else(|| {
+                    name.strip_prefix("mcp__")
+                        .and_then(|r| r.split_once("__").map(|x| x.0))
+                });
+                let tool = name.rsplit("__").next().unwrap_or(name);
+                let args: Value = serde_json::from_str(p["arguments"].as_str().unwrap_or("{}"))
+                    .unwrap_or_default();
+                let (kind, label) = match server {
+                    Some(s) if s == "cairn" || s.ends_with("_cairn") => {
+                        if tool == "recall" {
+                            recalled = true
+                        } else if matches!(tool, "remember" | "supersede" | "forget" | "confirm") {
+                            wrote = true
+                        }
+                        ("memory", format!("cairn {tool}"))
+                    }
+                    Some(s) => {
+                        external = true;
+                        (
+                            "tool",
+                            format!(
+                                "{} {tool}",
+                                s.trim_start_matches("mistral_")
+                                    .split('_')
+                                    .next()
+                                    .unwrap_or(s)
+                            ),
+                        )
+                    }
+                    None => {
+                        external = true;
+                        let cmd = args["cmd"].as_str().unwrap_or(tool);
+                        (
+                            "shell",
+                            cmd.lines().next().unwrap_or("").chars().take(90).collect(),
+                        )
+                    }
+                };
+                activity.push(json!({"kind": kind, "text": label, "at": at}));
+            }
+            "reasoning" => {
+                for s in p["summary"].as_array().into_iter().flatten() {
+                    if let Some(t) = s["text"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+                        activity.push(json!({"kind": "note", "text": t, "at": at}));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let skip = activity.len().saturating_sub(12);
+    json!({"session": path.display().to_string(), "prompt_sent": prompt_sent, "done": done,
+        "recalled": recalled, "external": external, "wrote": wrote,
+        "tokens": tokens, "context": context, "context_window": window, "tool_calls": calls,
+        "activity": activity.split_off(skip)})
+}
+
 fn log_tail(path: &str) -> String {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let t = text.trim_end();
@@ -521,6 +659,39 @@ mod tests {
             prompt: "say hi".into(),
             runnable: true,
         }
+    }
+
+    #[test]
+    fn reads_progress_from_a_codex_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("rollout-x-sid.jsonl");
+        std::fs::write(&f, [
+            r#"{"timestamp":"t0","payload":{"type":"task_started"}}"#,
+            r#"{"timestamp":"t1","payload":{"type":"function_call","name":"recall","namespace":"mcp__cairn","arguments":"{}"}}"#,
+            r#"{"timestamp":"t2","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"Checking PRs"}]}}"#,
+            r#"{"timestamp":"t3","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"gh pr view 1\"}"}}"#,
+            r#"{"timestamp":"t4","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":42},"last_token_usage":{"input_tokens":30},"model_context_window":100}}}"#,
+        ].join("\n")).unwrap();
+        let v = session_progress(&f);
+        assert_eq!(v["tokens"], 42);
+        assert_eq!(v["context"], 30);
+        assert_eq!(v["tool_calls"], 2);
+        assert_eq!(
+            (
+                v["prompt_sent"].as_bool(),
+                v["recalled"].as_bool(),
+                v["external"].as_bool(),
+                v["wrote"].as_bool()
+            ),
+            (Some(true), Some(true), Some(true), Some(false))
+        );
+        let texts: Vec<&str> = v["activity"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(texts, ["cairn recall", "Checking PRs", "gh pr view 1"]);
     }
 
     #[test]
