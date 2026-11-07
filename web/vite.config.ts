@@ -1,10 +1,11 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import tailwindcss from '@tailwindcss/vite';
 
 // The build is embedded in the cairn binary (src/ui.rs), so it emits fixed names:
 // dist/index.html, dist/app.js, dist/app.css. No inline scripts: the page's CSP forbids them.
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), tailwindcss()],
   build: {
     outDir: 'dist',
     emptyOutDir: true,

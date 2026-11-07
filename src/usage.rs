@@ -36,9 +36,30 @@ pub fn usage(store: &Store) -> Result<Value> {
             let v = s.query_map([], f)?.collect::<std::result::Result<_, _>>()?;
             Ok(v)
         };
+    // Facts added, facts retired (replaced or forgotten) and entities created, per local day.
     let per_day = rows(
-        "SELECT date(created_at, 'unixepoch', 'localtime') d, count(*) FROM observations GROUP BY d ORDER BY d",
-        |r| Ok(json!({"day": r.get::<_, String>(0)?, "facts": r.get::<_, i64>(1)?})),
+        "SELECT d, sum(a), sum(r), sum(e) FROM (
+           SELECT date(created_at, 'unixepoch', 'localtime') d, 1 a, 0 r, 0 e FROM observations
+           UNION ALL SELECT date(valid_to, 'unixepoch', 'localtime'), 0, 1, 0 FROM observations
+             WHERE valid_to IS NOT NULL
+           UNION ALL SELECT date(created_at, 'unixepoch', 'localtime'), 0, 0, 1 FROM nodes)
+         GROUP BY d ORDER BY d",
+        |r| {
+            Ok(
+                json!({"day": r.get::<_, String>(0)?, "facts": r.get::<_, i64>(1)?,
+                      "replaced": r.get::<_, i64>(2)?, "entities": r.get::<_, i64>(3)?}),
+            )
+        },
+    )?;
+    let types = rows(
+        "SELECT type, count(*) FROM nodes GROUP BY type ORDER BY 2 DESC, 1",
+        |r| Ok(json!({"type": r.get::<_, String>(0)?, "count": r.get::<_, i64>(1)?})),
+    )?;
+    // Seconds to add to UTC for local time, so session days line up with the SQLite days above.
+    let offset: i64 = c.query_row(
+        "SELECT strftime('%s', datetime('now', 'localtime')) - strftime('%s', 'now')",
+        [],
+        |r| r.get(0),
     )?;
     let top = rows(
         "SELECT id, name, access_count FROM nodes WHERE access_count > 0 ORDER BY access_count DESC LIMIT 10",
@@ -54,14 +75,15 @@ pub fn usage(store: &Store) -> Result<Value> {
     Ok(json!({
         "since": since,
         "graph": {"entities": entities, "facts": facts, "live": live, "superseded": superseded,
-                  "relations": relations, "reads": reads, "per_day": per_day, "top": top},
+                  "relations": relations, "reads": reads, "per_day": per_day, "top": top, "types": types},
         "jobs": jobs,
-        "sessions": scan_all(since),
+        "sessions": scan_all(since, offset),
     }))
 }
 
 #[derive(Default)]
 struct Session {
+    day: String,
     calls: u64,
     cairn: BTreeMap<String, u64>,
     tokens: u64,
@@ -94,7 +116,7 @@ pub(crate) fn home(var: &str, default: &str) -> Option<PathBuf> {
 }
 
 /// Sessions from every agent whose logs exist: Codex, Claude Code, Vibe.
-fn scan_all(since: i64) -> Value {
+fn scan_all(since: i64, offset: i64) -> Value {
     let sources: [(&str, Option<PathBuf>, fn(&Path) -> Option<Session>); 3] = [
         (
             "Codex",
@@ -122,7 +144,14 @@ fn scan_all(since: i64) -> Value {
         walk(&dir, since, &mut files);
         let sessions: Vec<Session> = files
             .iter()
-            .filter_map(|f| parse(f))
+            .filter_map(|f| {
+                let mut s = parse(f)?;
+                // shortcut: a session counts on the day its log was last written; multi-day sessions count once.
+                let mtime = std::fs::metadata(f).and_then(|m| m.modified()).ok()?;
+                let t = mtime.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+                s.day = crate::backup::day_string(t + offset);
+                Some(s)
+            })
             .filter(|s| s.calls > 0)
             .collect();
         let mut v = summarize(&sessions);
@@ -145,13 +174,25 @@ fn summarize(sessions: &[Session]) -> Value {
     }
     let with: Vec<&Session> = sessions.iter().filter(|s| !s.cairn.is_empty()).collect();
     let without: Vec<&Session> = sessions.iter().filter(|s| s.cairn.is_empty()).collect();
+    let mut days: BTreeMap<&str, [u64; 4]> = BTreeMap::new();
+    for s in sessions {
+        let d = days.entry(&s.day).or_default();
+        d[0] += 1;
+        d[1] += u64::from(!s.cairn.is_empty());
+        d[2] += s.cairn.get("recall").copied().unwrap_or(0);
+        d[3] += s.cairn.values().sum::<u64>() - s.cairn.get("recall").copied().unwrap_or(0);
+    }
+    let per_day: Vec<Value> = days
+        .iter()
+        .map(|(day, [n, w, r, o])| json!({"day": day, "sessions": n, "with_cairn": w, "recalls": r, "other_calls": o}))
+        .collect();
     let side = |v: &[&Session]| json!({"tokens": median(v.iter().map(|s| s.tokens).collect()), "calls": median(v.iter().map(|s| s.calls).collect())});
     json!({
         "total": sessions.len(), "with_cairn": with.len(), "calls": calls,
         "recall_hits": sessions.iter().map(|s| s.hits).sum::<u64>(),
         "recall_empty": sessions.iter().map(|s| s.empty).sum::<u64>(),
         "recall_tokens_median": median(sessions.iter().flat_map(|s| s.hit_tokens.iter().copied()).collect()),
-        "with": side(&with), "without": side(&without),
+        "with": side(&with), "without": side(&without), "per_day": per_day,
     })
 }
 

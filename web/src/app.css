@@ -349,8 +349,14 @@ code, .id { font-family: var(--mono); font-size: 0.8125em; }
 .project-pick label { color: var(--slate); font-size: var(--step--1); flex: none; }
 .project-pick select {
   flex: 1; min-width: 0;
-  border: 1px solid var(--contour); background: var(--mist); border-radius: 8px;
-  padding: 6px 10px; font-weight: 600; cursor: pointer;
+  appearance: none;
+  border: 1px solid var(--contour); border-radius: 8px;
+  /* Our own chevron, centred and themed; the native arrow sits off-centre. */
+  background:
+    linear-gradient(45deg, transparent 50%, var(--slate) 50%) calc(100% - 16px) calc(50% + 1px) / 5px 5px no-repeat,
+    linear-gradient(135deg, var(--slate) 50%, transparent 50%) calc(100% - 11px) calc(50% + 1px) / 5px 5px no-repeat,
+    var(--mist);
+  padding: 6px 30px 6px 10px; font-weight: 600; cursor: pointer;
 }
 .project-pick select:hover { border-color: var(--slate); }
 .project-pick select:focus-visible { outline: 2px solid var(--trail); outline-offset: 1px; }
@@ -427,7 +433,12 @@ code, .id { font-family: var(--mono); font-size: 0.8125em; }
 .rel .when { margin-left: auto; }
 .panel .more { margin-top: 20px; }
 
-body.panel-closed .panel, body.panel-closed .panel-resize { display: none; }
+body.panel-closed .panel-resize { display: none; }
+/* Slide in from the right; .closing plays it backwards before unmounting. */
+.panel { animation: panel-in 0.2s ease; }
+.panel.closing { animation: panel-out 0.2s ease forwards; pointer-events: none; }
+@keyframes panel-in { from { margin-right: calc(-1 * var(--panel-w, 400px)); opacity: 0; } }
+@keyframes panel-out { to { margin-right: calc(-1 * var(--panel-w, 400px)); opacity: 0; } }
 .panel { position: relative; }
 .panel-close { position: sticky; top: -10px; float: right; margin: -12px -14px 0 8px; width: 28px; height: 28px; border: 1px solid var(--contour); border-radius: 8px; background: var(--paper); color: var(--slate); font-size: 18px; line-height: 1; cursor: pointer; z-index: 1; }
 .panel-close:hover { color: var(--granite); border-color: var(--slate); }
@@ -503,13 +514,16 @@ details.fold > summary h3::after {
 details.fold:not([open]) > summary h3::after { transform: translateY(1px) rotate(-45deg); }
 details.fold > summary:hover h3::after { border-color: var(--granite); }
 /* Slide open and closed where the browser can animate to auto height. */
-details.fold { interpolate-size: allow-keywords; }
-details.fold::details-content {
+details { interpolate-size: allow-keywords; }
+details::details-content {
   block-size: 0;
   overflow: hidden;
   transition: block-size 0.22s ease, content-visibility 0.22s allow-discrete;
 }
-details.fold[open]::details-content { block-size: auto; }
+details[open]::details-content { block-size: auto; }
+
+/* Loading placeholder. */
+.skel { border-radius: 6px; background: linear-gradient(90deg, var(--contour) 0, color-mix(in srgb, var(--contour) 40%, transparent) 50%, var(--contour) 100%) 0 0 / 200% 100%; animation: shimmer 1.4s linear infinite; }
 
 details.history { margin-top: 24px; }
 details.history summary { cursor: pointer; color: var(--slate); }
@@ -537,7 +551,8 @@ details.history s { text-decoration-color: var(--edge); }
 .toast.error { background: var(--danger); }
 
 @media (prefers-reduced-motion: reduce) {
-  details.fold::details-content, details.fold > summary h3::after { transition: none; }
+  details::details-content, details.fold > summary h3::after { transition: none; }
+  .panel, .panel.closing, .skel { animation: none; }
   .toast { transition: none; }
   .live.pulse::before { animation: none; }
 }
@@ -560,6 +575,7 @@ body.resizing { cursor: col-resize; user-select: none; }
   .tabs [role="tablist"] { flex-direction: row; }
   .tabs-cat { display: none; }
   .panel-resize { display: none; }
+  .panel, .panel.closing { animation: none; }
   .panel { width: auto; border-left: 0; border-top: 1px solid var(--contour); padding: 18px 16px 32px; overflow: visible; }
   .legend { flex-wrap: nowrap; overflow-x: auto; max-width: calc(100% - 150px); scrollbar-width: none; }
   .legend button { white-space: nowrap; }
@@ -621,20 +637,9 @@ body.resizing { cursor: col-resize; user-select: none; }
 .latent { display: flex; flex-direction: column; overflow: hidden; }
 .latent-head { padding: 22px 28px 0; margin-right: 260px; }
 .latent-head h2 { margin: 0 0 4px; font-size: var(--step-3); font-weight: 700; letter-spacing: -0.02em; }
-.latent-key { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 8px 0 0; font-size: var(--step--1); color: var(--slate); }
-.latent-key i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; }
-.latent-canvas { flex: 1; min-height: 0; width: 100%; display: block; }
-.ugrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
-.ustat { padding: 12px 14px; border: 1px solid var(--contour); border-radius: 10px; background: var(--paper); }
-.ustat b { display: block; font-size: var(--step-2); font-variant-numeric: tabular-nums; color: var(--granite); }
-.ustat span { font-size: var(--step--1); color: var(--slate); }
-.utable { margin: 12px 0 6px; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-.utable th, .utable td { padding: 4px 18px 4px 0; text-align: left; }
-.utable th { font-weight: 600; font-size: var(--step--1); color: var(--slate); }
-.ubars { display: flex; align-items: flex-end; gap: 6px; height: 120px; }
-.ubar { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; height: 100%; min-width: 0; }
-.ubar span { width: 100%; max-width: 36px; background: var(--trail); border-radius: 4px 4px 0 0; }
-.ubar small { font-size: var(--step--2, 11px); color: var(--slate); }
-.utop { margin: 0; padding-left: 20px; }
+.latent-chart { flex: 1; min-height: 0; padding: 8px 20px 16px; }
+/* The chart's legend buttons carry inline styles; bring them in line with the app's chips. */
+.latent-chart .ts-chart__interactive-legend button { min-height: 0 !important; padding: 3px 10px !important; font: 500 var(--step--1) / 1.4 var(--font) !important; color: var(--granite) !important; background: var(--paper) !important; border-color: var(--contour) !important; }
+.latent-chart .ts-chart__interactive-legend button[aria-pressed="false"] { color: var(--slate) !important; opacity: 0.55; }
 
 #root { display: contents; }

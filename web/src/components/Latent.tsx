@@ -1,90 +1,111 @@
-import { useEffect, useRef, useState } from 'react';
-import { api, scopeQuery, type Latent as L } from '../api';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { defineChart, dot, text } from '@tanstack/charts';
+import { controlledSignal } from '@tanstack/charts/interaction/signal';
+import { interactiveColorLegend, type InteractiveColorLegendChange } from '@tanstack/charts/legend';
+import { scaleLinear } from '@tanstack/charts/scales/linear';
+import { keyedSelection, whenSelected } from '@tanstack/charts/selection';
+import { tooltip } from '@tanstack/charts/tooltip';
+import { Chart } from '@tanstack/charts/react';
+import { api, type Latent as L } from '../api';
 import { select } from '../actions';
 import { useStore } from '../store';
-import { T, typeColor } from '../theme';
+import { typeColor } from '../theme';
 import { displayName } from '../util';
 
 type Pt = L['points'][number];
 
-/** Entities placed by their embeddings, projected to 2D (PCA, server side). Nearby dots mean similar text. */
+/** Every embedding (entities and current facts) projected to 2D (PCA, server side). Nearby dots mean similar text. */
 export function Latent() {
-  const project = useStore((s) => s.project);
   const sel = useStore((s) => s.sel);
   const matches = useStore((s) => s.matches);
   const version = useStore((s) => s.stats?.version);
   const [L, setL] = useState<L | null>(null);
-  const [hover, setHover] = useState<Pt | null>(null);
-  const [size, setSize] = useState(0);
-  const cv = useRef<HTMLCanvasElement>(null);
-  const shown = useRef<{ p: Pt; x: number; y: number }[]>([]);
+  const [hidden, setHidden] = useState<string[]>([]);
+  const [box, setBox] = useState({ w: 1, h: 1 });
+  const host = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     let live = true;
-    api<L>('/api/latent' + scopeQuery(project ?? '')).then((l) => live && setL(l), (e: Error) => live && setL({ error: e.message, points: [], explained: [] }));
+    // Not scoped to the project: this view shows every embedding in the store.
+    api<L>('/api/latent').then((l) => live && setL(l), (e: Error) => live && setL({ error: e.message, points: [], explained: [] }));
     return () => { live = false; };
-  }, [project, version]);
+  }, [version]);
 
   useEffect(() => {
-    const ro = new ResizeObserver(() => setSize((n) => n + 1));
-    ro.observe(cv.current!);
+    const el = host.current!;
+    const ro = new ResizeObserver(() => setBox({ w: el.clientWidth || 1, h: el.clientHeight || 1 }));
+    ro.observe(el);
     return () => ro.disconnect();
   }, []);
 
-  useEffect(() => {
-    const el = cv.current;
-    if (!el || !L) return;
-    const r = el.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
-    el.width = r.width * dpr; el.height = r.height * dpr;
-    const c = el.getContext('2d')!;
-    c.setTransform(dpr, 0, 0, dpr, 0, 0);
-    c.clearRect(0, 0, r.width, r.height);
-    const s = Math.max(10, Math.min(r.width, r.height) / 2 - 40);
-    shown.current = L.points.map((p) => ({ p, x: r.width / 2 + p.x * s, y: r.height / 2 - p.y * s }));
-    const lit = (p: Pt) => p.id === sel || p === hover || !!(matches && matches.has(p.id));
-    c.font = `12px ${T.font}`;
-    for (const { p, x, y } of shown.current) {
-      c.globalAlpha = matches && !lit(p) ? 0.2 : 1;
-      c.beginPath(); c.arc(x, y, lit(p) ? 6 : 4.5, 0, 2 * Math.PI);
-      c.fillStyle = typeColor(p.type); c.fill();
-      if (lit(p)) { c.lineWidth = 2; c.strokeStyle = T.ink; c.stroke(); }
-    }
-    c.globalAlpha = 1;
-    // Labels: highlighted ones first, then any other that fits without overlapping.
-    const boxes: number[][] = [];
-    c.textBaseline = 'middle';
-    for (const { p, x, y } of [...shown.current].sort((a, b) => Number(lit(b.p)) - Number(lit(a.p)))) {
-      if (matches && !lit(p)) continue;
-      const text = displayName(p), w = c.measureText(text).width, box = [x + 8, y - 8, x + 12 + w, y + 8];
-      if (!lit(p) && boxes.some((o) => box[0] < o[2] && o[0] < box[2] && box[1] < o[3] && o[1] < box[3])) continue;
-      boxes.push(box);
-      c.fillStyle = lit(p) ? T.ink : T.slate;
-      c.fillText(text, x + 8, y);
-    }
-  }, [L, sel, matches, hover, size]);
+  const pts = L?.points ?? [];
+  const entities = pts.filter((p) => p.kind === 'entity');
+  const facts = pts.length - entities.length;
+  const types = useMemo(() => [...new Set(pts.map((p) => p.type))].sort(), [L]);
 
-  const hit = (ev: React.PointerEvent | React.MouseEvent): Pt | null => {
-    const r = ev.currentTarget.getBoundingClientRect(), mx = ev.clientX - r.left, my = ev.clientY - r.top;
-    let best: Pt | null = null, bd = 100; // within 10px
-    for (const { p, x, y } of shown.current) { const d = (x - mx) ** 2 + (y - my) ** 2; if (d < bd) { bd = d; best = p; } }
-    return best;
-  };
-  const n = L?.points.length ?? 0;
+  const definition = useMemo(() => {
+    if (!pts.length) return null;
+    const names = new Map(entities.map((p) => [p.id, displayName(p)]));
+    const ents = pts.filter((p) => p.kind === 'entity'), fs = pts.filter((p) => p.kind === 'fact');
+    const lit = matches ? pts.filter((p) => matches.has(p.id)) : [];
+    const dim = matches ? 0.15 : 1;
+    const selection = keyedSelection<Pt, string, number, number>({
+      selected: controlledSignal(sel && names.has(sel) ? sel : null, (next) => { void select(next); }),
+      key: (p) => p.id,
+    });
+    // Same units on both axes, so distances read the same in every direction.
+    const r = box.w / box.h, pad = 1.08;
+    const xd = r >= 1 ? [-pad * r, pad * r] : [-pad, pad], yd = r >= 1 ? [-pad, pad] : [-pad / r, pad / r];
+    // A fact shares its entity's id, so it needs its own key or dots of one entity merge.
+    const at = { x: 'x', y: 'y', z: 'type', key: (p: Pt) => (p.fact != null ? 'f' + p.fact : p.id) } as const;
+    return defineChart({
+      marks: [
+        dot(fs, { ...at, id: 'facts', r: 2.5, fillOpacity: 0.5 * dim }),
+        dot(ents, { ...at, id: 'entities', r: 4.5, fillOpacity: dim }),
+        ...(lit.length ? [
+          dot(lit, { ...at, id: 'matches', r: 5, stroke: 'var(--granite)', strokeWidth: 1.5 }),
+          text(lit.filter((p) => p.kind === 'entity'), { x: 'x', y: 'y', key: at.key, text: (p) => displayName(p), dx: 8, anchor: 'start', fontSize: 12, fill: 'var(--granite)' }),
+        ] : []),
+        whenSelected(dot(pts, { ...at, id: 'selected', r: 6, stroke: 'var(--granite)', strokeWidth: 2 }), selection),
+        whenSelected(text(ents, { x: 'x', y: 'y', key: at.key, text: (p) => displayName(p), dx: 9, anchor: 'start', fontSize: 12, fontWeight: 600, fill: 'var(--granite)' }), selection),
+      ],
+      scales: {
+        x: { scale: scaleLinear().domain(xd), axis: false },
+        y: { scale: scaleLinear().domain(yd), axis: false },
+      },
+      color: {
+        domain: types,
+        range: types.map(typeColor),
+        legend: interactiveColorLegend({
+          visible: controlledSignal<readonly string[], InteractiveColorLegendChange<string>>(types.filter((t) => !hidden.includes(t)), (v) => setHidden(types.filter((t) => !v.includes(t)))),
+          ariaLabel: 'Show or hide types',
+        }),
+      },
+      selection,
+      tooltip: {
+        use: tooltip,
+        sticky: false,
+        format: (pt) => pt.datum.kind === 'entity'
+          ? `${displayName(pt.datum)}\n${pt.datum.type}`
+          : `${pt.datum.name}\nFact about ${names.get(pt.datum.id) ?? pt.datum.id}`,
+      },
+    });
+  }, [L, sel, matches, hidden, box, types]);
+
   const pct = (v: number) => Math.round(100 * v) + '%';
   return (
     <div className="workview latent" id="latent">
       <div className="latent-head">
         <h2>Latent space</h2>
         {L ? <p className="muted small">{L.error ? 'Could not load: ' + L.error
-          : n < 3 ? 'Not enough embedded entities yet. They appear once meaning search has indexed them.'
-            : `${n} entities placed by meaning: close together means similar text. The two axes hold ${pct(L.explained[0] + L.explained[1])} of the variation${L.model ? ` (${L.model}).` : '.'}`}</p> : null}
-        <p className="latent-key">{[...new Set(L?.points.map((p) => p.type))].sort().map((t) => <span key={t}><i style={{ background: typeColor(t) }} />{t}</span>)}</p>
+          : pts.length < 3 ? 'Not enough embeddings yet. They appear once meaning search has indexed them.'
+            : `Every embedding: ${entities.length} entities (large dots) and ${facts} current facts (small dots), placed by meaning. Close together means similar text. The two axes hold ${pct(L.explained[0] + L.explained[1])} of the variation${L.model ? ` (${L.model}).` : '.'}`}</p>
+          : <div className="skel" style={{ width: '60%', height: 14, margin: '6px 0' }} />}
       </div>
-      <canvas className="latent-canvas" ref={cv} style={{ cursor: hover ? 'pointer' : undefined }}
-        aria-label="Entities placed by meaning: similar entities sit close together"
-        onPointerMove={(e) => { const p = hit(e); if (p !== hover) setHover(p); }}
-        onPointerLeave={() => setHover(null)}
-        onClick={(e) => { const p = hit(e); if (p) select(p.id); }} />
+      <div className="latent-chart chart-card" ref={host}>
+        {definition ? <Chart definition={definition} style={{ height: '100%' }}
+          ariaLabel="Entities and facts placed by meaning: similar ones sit close together" /> : null}
+      </div>
     </div>
   );
 }

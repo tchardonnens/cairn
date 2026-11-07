@@ -1,0 +1,27 @@
+/* Tailwind without preflight: app.css still owns the base styles. */
+@layer theme, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities);
+@source "./";
+
+/* cairn's palette as Tailwind colors (bg-paper, text-slate, border-contour…); light and dark come from app.css. */
+@theme inline {
+  --color-mist: var(--mist);
+  --color-paper: var(--paper);
+  --color-granite: var(--granite);
+  --color-slate: var(--slate);
+  --color-contour: var(--contour);
+  --color-edge: var(--edge);
+  --color-trail: var(--trail);
+  --color-lichen: var(--lichen);
+  --color-danger: var(--danger);
+  --color-wait: var(--wait);
+  --color-go: var(--go);
+  --font-sans: var(--font);
+  --font-mono: var(--mono);
+}
+
+/* TanStack Charts colors: text and grid follow currentColor, series take the palette tokens. */
+@layer utilities {
+  .chart-card .ts-chart-host { color: var(--slate); --ts-chart-1: var(--trail); --ts-chart-2: var(--lichen); --ts-chart-3: var(--go); --ts-chart-4: var(--danger); }
+}

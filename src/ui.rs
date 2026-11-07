@@ -254,10 +254,11 @@ fn write_response(stream: &mut TcpStream, r: &Response) -> std::io::Result<()> {
         431 => "Request Header Fields Too Large",
         _ => "Error",
     };
+    // The style hash is TanStack Charts' `style="display:block;overflow:visible"` on each chart SVG; only that exact string is allowed.
     let head = format!(
         "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\
          Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
-         Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
+         Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-hashes' 'sha256-o/Uyw7zLo4J8BUBBgP512YM+8EomgU1+Z2HO2gZtb3E='; img-src 'self' data:; \
          connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n",
         r.status,
         r.content_type,

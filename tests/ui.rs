@@ -585,7 +585,7 @@ fn focuses_boil_down_to_status_next_blockers_and_work() {
 }
 
 #[test]
-fn latent_space_places_embedded_entities_in_2d() {
+fn latent_space_places_every_embedding_in_2d() {
     let ui = start();
     let p = ui.port;
     assert_eq!(
@@ -611,14 +611,58 @@ fn latent_space_places_embedded_entities_in_2d() {
     .unwrap();
     s.embed_pending().unwrap();
 
+    cairn::mcp::call_tool(
+        &mut s,
+        "remember",
+        &json!({"observations": [{"entity": "svc:auth", "text": "Issues login tokens"}]}),
+    )
+    .unwrap();
+    s.embed_pending().unwrap();
+
     let v = http(p, "GET", "/api/latent", &[], "").json();
     let pts = v["points"].as_array().unwrap();
-    assert_eq!(pts.len(), 3, "{v}");
+    assert_eq!(pts.len(), 4, "three entities and one fact: {v}");
+    let fact = pts
+        .iter()
+        .find(|p| p["kind"] == "fact")
+        .expect("the fact is placed");
+    assert_eq!(
+        (fact["id"].as_str(), fact["name"].as_str()),
+        (Some("svc:auth"), Some("Issues login tokens"))
+    );
     assert_eq!(v["model"], "hash:64");
     for pt in pts {
         let (x, y) = (pt["x"].as_f64().unwrap(), pt["y"].as_f64().unwrap());
         assert!(x.abs() <= 1.0001 && y.abs() <= 1.0001, "{pt}");
     }
-    let total = v["explained"][0].as_f64().unwrap() + v["explained"][1].as_f64().unwrap();
-    assert!(total > 0.99, "three points fit in a plane: {v}");
+    assert!(v["explained"][0].as_f64().unwrap() > 0.0, "{v}");
+}
+
+#[test]
+fn usage_reports_daily_activity_and_types() {
+    let ui = start();
+    ui.agent(
+        "remember",
+        json!({
+            "entities": [{"id": "svc:a", "name": "A", "type": "service"}, {"id": "svc:b", "name": "B", "type": "service"},
+                         {"id": "team:t", "name": "T", "type": "team"}],
+            "observations": [{"entity": "svc:a", "text": "Old fact"}, {"entity": "svc:b", "text": "Other fact"}]
+        }),
+    )
+    .unwrap();
+    let n = http(ui.port, "GET", "/api/node?id=svc%3Aa", &[], "").json();
+    let id = n["fact_list"][0]["id"].as_i64().unwrap();
+    ui.agent("supersede", json!({"fact_id": id, "new_text": "New fact"}))
+        .unwrap();
+    let g = http(ui.port, "GET", "/api/usage", &[], "").json()["graph"].clone();
+    let day = &g["per_day"][0];
+    assert_eq!(
+        (
+            day["facts"].as_i64(),
+            day["replaced"].as_i64(),
+            day["entities"].as_i64()
+        ),
+        (Some(3), Some(1), Some(3))
+    );
+    assert_eq!(g["types"][0], json!({"type": "service", "count": 2}));
 }

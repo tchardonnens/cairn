@@ -78,16 +78,19 @@ export interface JobProgress {
 export const withProgressDefaults = (p: Partial<JobProgress> & Pick<JobProgress, 'job' | 'phase' | 'elapsed'>): JobProgress =>
   ({ tokens: 0, context: 0, context_window: null, tool_calls: 0, prompt_sent: false, done: false, activity: [], ...p });
 
-export interface Latent { points: { id: string; name: string; type: string; x: number; y: number }[]; explained: number[]; model?: string; error?: string }
+/** One embedding: an entity (`name` is its name) or a current fact (`name` is the fact's text, `id` its entity). */
+export interface Latent { points: { id: string; name: string; type: string; kind: 'entity' | 'fact'; fact?: number; x: number; y: number }[]; explained: number[]; model?: string; error?: string }
 
 export interface Usage {
   since: Ts | null;
   graph: { entities: number; live: number; superseded: number; relations: number; reads: number;
-    per_day: { day: string; facts: number }[]; top: { id: string; name: string; reads: number }[] };
+    per_day: { day: string; facts: number; replaced: number; entities: number }[];
+    top: { id: string; name: string; reads: number }[]; types: { type: string; count: number }[] };
   sessions: null | {
     total: number; with_cairn: number; recall_hits: number; recall_empty: number; recall_tokens_median: number;
     calls: Record<string, number>; with: { tokens: number; calls: number }; without: { tokens: number; calls: number };
     sources: { name: string; dir: string; total: number; with_cairn: number; calls: Record<string, number> }[];
+    per_day: { day: string; sessions: number; with_cairn: number; recalls: number; other_calls: number }[];
   };
   jobs: { state: string; count: number }[];
 }

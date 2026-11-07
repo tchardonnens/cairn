@@ -161,7 +161,19 @@ export function Today() {
   const F = useStore((s) => s.focuses);
   const timeline = useStore((s) => s.timeline);
   useJobProgress(F?.job ?? null);
-  if (!F) return <div className="workview" id="timeline" />; // still loading: blank rather than "Nothing in flight"
+  if (!F) return ( // still loading: a skeleton rather than "Nothing in flight"
+    <div className="workview" id="timeline" aria-busy="true">
+      <div className="today">
+        <div className="skel" style={{ width: 140, height: 14, marginBottom: 10 }} />
+        <div className="skel" style={{ width: 280, height: 34, marginBottom: 28 }} />
+        {[4, 3].map((n, i) => (
+          <section className="tsec" key={i}>
+            <div className="skel" style={{ width: 120, height: 18, marginBottom: 12 }} />
+            <div className="frows">{Array.from({ length: n }, (_, j) => <div key={j} className="skel" style={{ height: 20, margin: '13px 6px' }} />)}</div>
+          </section>))}
+      </div>
+    </div>
+  );
   const by: Record<FocusState, Focus[]> = { moving: [], waiting: [], done: [] };
   for (const f of F.focuses) by[focusState(f)].push(f);
   Object.values(by).forEach((l) => l.sort((a, b) => b.updated_at - a.updated_at));

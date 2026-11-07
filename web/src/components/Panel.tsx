@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Attention, Entity, Fact, Overview } from '../api';
 import { closePanel, copyText, explore, openSearch, runAction, select, setProject, setTab, toast } from '../actions';
 import { get, memoryTab, set, useStore } from '../store';
@@ -10,14 +10,23 @@ import { WorkProgress } from './Today';
 export function Panel() {
   const s = useStore((s) => s);
   const ref = useRef<HTMLElement>(null);
-  const open = memoryTab(s) && ((s.sel && s.node) || s.overviewOpen);
+  const open = memoryTab(s) && (!!s.sel || s.overviewOpen);
+  // Stay mounted for the slide-out, showing what was there when it closed.
+  const [shown, setShown] = useState(open);
+  const last = useRef<ReactNode>(null);
   useEffect(() => { document.body.classList.toggle('panel-closed', !open); }, [open]);
+  useEffect(() => {
+    if (open) { setShown(true); return; }
+    const t = setTimeout(() => setShown(false), 200);
+    return () => clearTimeout(t);
+  }, [open]);
   useEffect(() => { if (ref.current) ref.current.scrollTop = 0; }, [s.node?.id]);
-  if (!open) return null;
+  if (open) last.current = s.sel ? (s.node ? <EntityView n={s.node} /> : <EntitySkeleton />) : <OverviewView />;
+  if (!open && !shown) return null;
   return (
-    <aside className="panel" id="panel" ref={ref}>
+    <aside className={open ? 'panel' : 'panel closing'} id="panel" ref={ref} inert={!open}>
       <button type="button" className="panel-close" aria-label="Close panel" title="Close (Esc)" onClick={closePanel}>×</button>
-      {s.sel && s.node ? <EntityView n={s.node} /> : <OverviewView />}
+      {last.current}
     </aside>
   );
 }
@@ -26,6 +35,17 @@ function sourceEl(f: { source: string | null; text: string }, n?: Entity) {
   if (!f.source) return null;
   if (!isUrl(f.source)) return <span className="source">{f.source}</span>;
   return f.text.includes(f.source) || (n && n.aliases.includes(f.source)) ? null : <LinkChip url={f.source} />;
+}
+
+function EntitySkeleton() {
+  return (
+    <div aria-busy="true" aria-label="Loading">
+      <div className="skel" style={{ width: '70%', height: 26, marginBottom: 12 }} />
+      <div className="skel" style={{ width: '45%', height: 14, marginBottom: 20 }} />
+      <div className="skel" style={{ height: 52, marginBottom: 32 }} />
+      {[90, 75, 85, 60].map((w, i) => <div key={i} className="skel" style={{ width: w + '%', height: 14, marginBottom: 12 }} />)}
+    </div>
+  );
 }
 
 function EntityView({ n }: { n: Entity }) {

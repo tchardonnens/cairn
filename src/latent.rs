@@ -5,11 +5,18 @@ use crate::db::Result;
 use crate::store::Store;
 use serde_json::{Value, json};
 
-/// Entities with an embedding, projected to 2D. `only` restricts to those ids.
+/// Every embedding in the store, projected to 2D: one point per entity and one per
+/// current fact (`kind` tells them apart). `only` restricts to those entity ids and
+/// their facts.
 pub fn latent(store: &Store, only: Option<&[String]>) -> Result<Value> {
-    // A node's embedding is stored at FTS rowid = node rowid * 2 (see store.rs).
+    // Embeddings are keyed by FTS rowid: node rowid * 2, observation id * 2 + 1 (see store.rs).
     let mut stmt = store.conn.prepare_cached(
-        "SELECT n.id, n.name, lower(n.type), v.data, v.scale FROM nodes n JOIN vecs v ON v.rowid = n.rowid * 2",
+        "SELECT n.id, n.name, lower(n.type), 'entity', NULL, v.data, v.scale
+           FROM nodes n JOIN vecs v ON v.rowid = n.rowid * 2
+         UNION ALL
+         SELECT n.id, o.text, lower(n.type), 'fact', o.id, v.data, v.scale
+           FROM observations o JOIN nodes n ON n.id = o.node_id JOIN vecs v ON v.rowid = o.id * 2 + 1
+          WHERE o.valid_to IS NULL",
     )?;
     let keep: Option<std::collections::HashSet<&str>> =
         only.map(|ids| ids.iter().map(String::as_str).collect());
@@ -20,11 +27,13 @@ pub fn latent(store: &Store, only: Option<&[String]>) -> Result<Value> {
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
-            r.get::<_, Vec<u8>>(3)?,
-            r.get::<_, f64>(4)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, Option<i64>>(4)?,
+            r.get::<_, Vec<u8>>(5)?,
+            r.get::<_, f64>(6)?,
         ))
     })? {
-        let (id, name, kind, data, scale) = r?;
+        let (id, name, kind, what, fact, data, scale) = r?;
         if keep.as_ref().is_some_and(|k| !k.contains(id.as_str())) {
             continue;
         }
@@ -37,13 +46,19 @@ pub fn latent(store: &Store, only: Option<&[String]>) -> Result<Value> {
                 .map(|b| *b as i8 as f32 / scale as f32)
                 .collect(),
         );
-        meta.push((id, name, kind));
+        meta.push((id, name, kind, what, fact));
     }
     let (xy, explained) = project(&rows);
     let points: Vec<Value> = meta
         .into_iter()
         .zip(xy)
-        .map(|((id, name, kind), (x, y))| json!({"id": id, "name": name, "type": kind, "x": x, "y": y}))
+        .map(|((id, name, kind, what, fact), (x, y))| {
+            let mut p = json!({"id": id, "name": name, "type": kind, "kind": what, "x": x, "y": y});
+            if let Some(f) = fact {
+                p["fact"] = json!(f);
+            }
+            p
+        })
         .collect();
     Ok(json!({
         "model": crate::db::meta_get(&store.conn, "embed_model"),
