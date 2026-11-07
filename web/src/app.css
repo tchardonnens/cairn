@@ -637,7 +637,11 @@ body.resizing { cursor: col-resize; user-select: none; }
 .latent { display: flex; flex-direction: column; overflow: hidden; }
 .latent-head { padding: 22px 28px 0; margin-right: 260px; }
 .latent-head h2 { margin: 0 0 4px; font-size: var(--step-3); font-weight: 700; letter-spacing: -0.02em; }
-.latent-chart { flex: 1; min-height: 0; padding: 8px 20px 16px; }
+.latent-chart { flex: 1; min-height: 0; padding: 8px 20px 16px; position: relative; touch-action: none; cursor: grab; }
+.latent-chart.panning, .latent-chart.panning * { cursor: grabbing !important; }
+.latent-chart .ts-chart__interactive-legend { cursor: auto; }
+.latent-reset { position: absolute; top: 16px; right: 28px; padding: 3px 12px; font: 500 var(--step--1) / 1.4 var(--font); color: var(--granite); background: var(--paper); border: 1px solid var(--contour); border-radius: 999px; cursor: pointer; }
+.latent-reset:hover { border-color: var(--slate); }
 /* The chart's legend buttons carry inline styles; bring them in line with the app's chips. */
 .latent-chart .ts-chart__interactive-legend button { min-height: 0 !important; padding: 3px 10px !important; font: 500 var(--step--1) / 1.4 var(--font) !important; color: var(--granite) !important; background: var(--paper) !important; border-color: var(--contour) !important; }
 .latent-chart .ts-chart__interactive-legend button[aria-pressed="false"] { color: var(--slate) !important; opacity: 0.55; }
