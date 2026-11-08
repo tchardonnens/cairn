@@ -2,11 +2,14 @@
 //!
 //! Meant to sit behind a TLS-terminating proxy (Traefik). Each request carries
 //! `Authorization: Bearer <token>`; the token picks the tenant, and the tenant picks
-//! `$CAIRN_DATA/tenants/<tenant>/graph.db`. Paths come only from the tokens file,
-//! never from the request. The server can read every tenant's memory in plaintext.
+//! `$CAIRN_DATA/tenants/<tenant>/graph.db`. A token is either a static one from the
+//! tokens file or an OAuth access token checked with the provider (`oauth.rs`). Tenant
+//! names come only from the tokens file or the OAuth allowlist, never from the request.
+//! The server can read every tenant's memory in plaintext.
 
 use crate::embed::{self, EmbedHandle};
 use crate::mcp::Server;
+use crate::oauth::{self, Oauth};
 use crate::store::Store;
 use crate::ui::{ConnSlot, MAX_CONNECTIONS, Request, Response, read_request, write_response};
 use serde_json::{Value, json};
@@ -14,7 +17,7 @@ use std::collections::HashMap;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 static OPEN_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
@@ -29,6 +32,36 @@ pub fn valid_tenant(t: &str) -> bool {
         && t.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         && !t.starts_with('-')
+}
+
+/// How requests authenticate: static tokens, OAuth, or both. At least one is set.
+#[derive(Default)]
+pub struct Auth {
+    pub tokens: Tokens,
+    pub oauth: Option<Oauth>,
+}
+
+impl Auth {
+    fn tenant_for(&self, req: &Request) -> Option<String> {
+        if let Some(t) = tenant_for(&self.tokens, req) {
+            return Some(t.to_string());
+        }
+        let given = bearer(req)?;
+        self.oauth.as_ref()?.tenant_for(given)
+    }
+
+    fn unauthorized(&self) -> Response {
+        let mut r = Response::error(401, "missing or invalid bearer token");
+        r.www_authenticate = self.oauth.as_ref().map(Oauth::challenge);
+        r
+    }
+}
+
+fn bearer(req: &Request) -> Option<&str> {
+    let v = req.headers.get("authorization")?;
+    let (scheme, token) = v.split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }
 
 /// Parse a tokens file: one `tenant:token` per line, `#` comments and blank lines ignored.
@@ -69,12 +102,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// The tenant a request authenticates as. Checks every token so timing doesn't say which matched.
 fn tenant_for<'a>(tokens: &'a Tokens, req: &Request) -> Option<&'a str> {
-    let given = req
-        .headers
-        .get("authorization")?
-        .strip_prefix("Bearer ")?
-        .trim()
-        .as_bytes();
+    let given = bearer(req)?.as_bytes();
     let mut found = None;
     for (tenant, token) in tokens {
         if ct_eq(token.as_bytes(), given) {
@@ -105,21 +133,22 @@ type Job = (String, Value, mpsc::Sender<Vec<Value>>);
 pub fn serve(
     listener: TcpListener,
     data: PathBuf,
-    tokens: Tokens,
+    auth: Auth,
     embed: EmbedHandle,
     on_ready: impl FnOnce(&str),
 ) -> std::io::Result<()> {
     let addr = listener.local_addr()?;
     let (tx, rx) = mpsc::channel::<Job>();
+    let auth = Arc::new(auth);
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let Some(slot) = ConnSlot::acquire(&OPEN_CONNECTIONS, MAX_CONNECTIONS) else {
                 continue;
             };
-            let (tx, tokens) = (tx.clone(), tokens.clone());
+            let (tx, auth) = (tx.clone(), Arc::clone(&auth));
             std::thread::spawn(move || {
                 let _slot = slot;
-                let _ = serve_connection(stream, &tokens, &tx);
+                let _ = serve_connection(stream, &auth, &tx);
             });
         }
     });
@@ -153,24 +182,30 @@ pub fn serve(
 
 fn serve_connection(
     mut stream: TcpStream,
-    tokens: &Tokens,
+    auth: &Auth,
     tx: &mpsc::Sender<Job>,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     let resp = match read_request(&mut stream) {
-        Ok(req) => handle(&req, tokens, tx),
+        Ok(req) => handle(&req, auth, tx),
         Err(r) => r,
     };
     write_response(&mut stream, &resp)
 }
 
-fn handle(req: &Request, tokens: &Tokens, tx: &mpsc::Sender<Job>) -> Response {
+fn handle(req: &Request, auth: &Auth, tx: &mpsc::Sender<Job>) -> Response {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/healthz") => Response::json(200, json!({"ok": true})),
+        ("GET", p)
+            if auth.oauth.is_some()
+                && (p == oauth::METADATA_PATH || p == format!("{}/mcp", oauth::METADATA_PATH)) =>
+        {
+            Response::json(200, auth.oauth.as_ref().expect("checked").metadata())
+        }
         (_, "/mcp") => {
-            let Some(tenant) = tenant_for(tokens, req) else {
-                return Response::error(401, "missing or invalid bearer token");
+            let Some(tenant) = auth.tenant_for(req) else {
+                return auth.unauthorized();
             };
             if req.method != "POST" {
                 // No server-sent events: every reply comes back in the POST response.
@@ -188,7 +223,7 @@ fn handle(req: &Request, tokens: &Tokens, tx: &mpsc::Sender<Job>) -> Response {
             };
             let batch = msg.is_array();
             let (rtx, rrx) = mpsc::channel();
-            if tx.send((tenant.to_string(), msg, rtx)).is_err() {
+            if tx.send((tenant, msg, rtx)).is_err() {
                 return Response::error(500, "server stopped");
             }
             let mut out = rrx.recv().unwrap_or_default();
@@ -197,6 +232,7 @@ fn handle(req: &Request, tokens: &Tokens, tx: &mpsc::Sender<Job>) -> Response {
                     status: 202,
                     content_type: "application/json",
                     body: Vec::new(),
+                    www_authenticate: None,
                 },
                 (1, false) => Response::json(200, out.remove(0)),
                 _ => Response::json(200, Value::Array(out)),

@@ -101,7 +101,7 @@ metadata:
 spec:
   entryPoints: [websecure]
   routes:
-    - match: Host(`cairn.example.com`) && (Path(`/mcp`) || Path(`/healthz`)) # change me
+    - match: Host(`cairn.example.com`) && (Path(`/mcp`) || Path(`/healthz`) || PathPrefix(`/.well-known/oauth-protected-resource`)) # change me
       kind: Rule
       middlewares:
         - name: cairn-ratelimit
