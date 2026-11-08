@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>cairn: local and hosted, how it works</title>
+<style>
+:root{--mist:#f5f7fa;--paper:#fff;--granite:#1d2733;--slate:#5b6878;--contour:#e1e6ec;--edge:#9aa6b2;--trail:#2f6fec;--lichen:#c98a12;--lichen-wash:#fff4dc;--danger:#d9443a;--go:#16a36a;--go-wash:#e6f6ee;--bad-wash:#fdecea;
+--font:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;--mono:ui-monospace,SFMono-Regular,Menlo,monospace}
+@media (prefers-color-scheme:dark){:root{--mist:#11161c;--paper:#18202a;--granite:#e6ebf1;--slate:#9aa6b2;--contour:#2a3542;--edge:#5b6878;--lichen-wash:#2b2412;--go-wash:#11291f;--bad-wash:#2d1714}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--mist);color:var(--granite);font:16px/1.55 var(--font)}
+main{max-width:1040px;margin:0 auto;padding:40px 24px 80px}
+header{display:flex;gap:14px;align-items:center;margin-bottom:8px}
+header svg{width:36px;height:36px;fill:var(--granite)}
+h1{font-size:30px;margin:0;letter-spacing:-.01em}
+h2{font-size:22px;margin:48px 0 12px;padding-top:12px;border-top:1px solid var(--contour)}
+h3{font-size:17px;margin:24px 0 8px}
+p,li{color:var(--granite)}
+.lede{font-size:18px;color:var(--slate);max-width:780px}
+.muted{color:var(--slate)}
+code{font:13.5px var(--mono);background:var(--paper);border:1px solid var(--contour);border-radius:4px;padding:1px 5px}
+nav{display:flex;flex-wrap:wrap;gap:8px;margin:20px 0 0}
+nav a{font-size:14px;color:var(--trail);text-decoration:none;border:1px solid var(--contour);background:var(--paper);border-radius:999px;padding:4px 12px}
+.card h3:first-child{margin-top:0}
+.card{background:var(--paper);border:1px solid var(--contour);border-radius:10px;padding:18px 20px;margin:14px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}
+.grid .card{margin:0}
+.tag{display:inline-block;font-size:12px;font-weight:600;border-radius:999px;padding:2px 9px;margin-right:6px}
+.ok{background:var(--go-wash);color:var(--go)}.warn{background:var(--lichen-wash);color:var(--lichen)}.no{background:var(--bad-wash);color:var(--danger)}
+table{width:100%;border-collapse:collapse;background:var(--paper);border:1px solid var(--contour);border-radius:10px;overflow:hidden;font-size:14.5px}
+th,td{text-align:left;vertical-align:top;padding:10px 12px;border-bottom:1px solid var(--contour)}
+th{font-size:13px;color:var(--slate);font-weight:600;background:var(--mist)}
+tr:last-child td{border-bottom:0}
+.rec{border-left:4px solid var(--trail)}
+.diagram{background:var(--paper);border:1px solid var(--contour);border-radius:10px;padding:12px;margin:14px 0}
+.diagram svg{width:100%;height:auto;display:block}
+.d-box{fill:var(--mist);stroke:var(--edge)}.d-box2{fill:var(--paper);stroke:var(--trail);stroke-width:1.5}
+.d-lock{fill:var(--lichen-wash);stroke:var(--lichen)}
+.d-t{fill:var(--granite);font:13px var(--font)}.d-s{fill:var(--slate);font:11.5px var(--font)}.d-m{fill:var(--slate);font:11px var(--mono)}
+.d-line{stroke:var(--edge);stroke-width:1.5;fill:none}.d-ar{stroke:var(--trail);stroke-width:1.8;fill:none;marker-end:url(#a)}
+.d-x{stroke:var(--danger);stroke-width:1.8;fill:none;stroke-dasharray:5 4}
+ol.phases{counter-reset:p;list-style:none;padding:0}
+ol.phases>li{counter-increment:p;position:relative;padding-left:48px;margin:18px 0}
+ol.phases>li::before{content:counter(p);position:absolute;left:0;top:0;width:32px;height:32px;border-radius:50%;background:var(--trail);color:#fff;font-weight:700;display:grid;place-items:center}
+footer{margin-top:56px;color:var(--slate);font-size:13px}
+pre{background:var(--paper);border:1px solid var(--contour);border-radius:8px;padding:12px;overflow-x:auto}pre code{border:0;padding:0}
+</style>
+</head>
+<body>
+<main>
+<header>
+<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.2 21.2c-1.6 0-2.6-.9-2.4-1.9.3-1.3 2.4-2 4.9-2.1l6.1-.1c2.7 0 5 .7 5.3 2 .2 1.1-1 2.1-2.8 2.1z"/><path d="M8.1 15.9c-1.2 0-1.9-.7-1.7-1.5.3-1.1 2-1.7 4-1.7 2.2 0 4.1.5 4.3 1.6.2.9-.7 1.6-2.2 1.6z"/><path d="M9.6 11.4c-.9 0-1.4-.6-1.2-1.3.2-.9 1.4-1.4 2.7-1.4 1.5 0 2.7.5 2.8 1.3.1.8-.6 1.4-1.6 1.4z"/><path d="M10.9 7.5c-.6 0-1-.5-.8-1 .2-.7 1-1 1.8-1 .9 0 1.6.4 1.6 1 0 .6-.5 1-1.2 1z"/></svg>
+<h1>cairn: local and hosted</h1>
+</header>
+<p class="lede">cairn now runs in two modes. Local mode is what you already use, and nothing about it changed. Hosted mode is new: a server on your cluster that phones, web apps and other machines reach over HTTPS.</p>
+<nav><a href="#short">In short</a><a href="#local">Local</a><a href="#hosted">Hosted</a><a href="#request">A request</a><a href="#security">Security</a><a href="#setup">Setup</a><a href="#limits">Limits</a></nav>
+
+<h2 id="short">In short</h2>
+<div class="grid">
+<div class="card"><h3><span class="tag ok">unchanged</span>Local</h3>
+<p>Your agent (Codex, Claude Code) starts <code>cairn serve</code> as a child process and talks to it over stdin/stdout. Memory is in <code>&lt;repo&gt;/.cairn/graph.db</code> on your laptop. The UI, hooks, jobs, git staleness and backups all work as before.</p></div>
+<div class="card"><h3><span class="tag warn">new</span>Hosted</h3>
+<p><code>cairn serve --http 0.0.0.0:8080</code> runs in a pod. Agents send MCP requests to <code>https://&lt;host&gt;/mcp</code> with a bearer token. The token picks a tenant, and each tenant has its own <code>graph.db</code>.</p></div>
+</div>
+<div class="card"><strong>The two modes don't sync.</strong> Your local graphs and a hosted tenant are separate files. What Camille saves from her phone lives on the server. What you save in Codex stays in your repository's <code>.cairn/</code>. The relay design in <a href="multi-machine.html">multi-machine.html</a> is how they could merge later.</div>
+
+<h2 id="local">Local mode (as before)</h2>
+<div class="diagram"><svg viewBox="0 0 900 170" role="img" aria-label="Local mode">
+<rect class="d-box" x="20" y="40" width="220" height="80" rx="8"/><text x="130" y="76" text-anchor="middle" fill="currentColor" font-size="15">Codex / Claude Code</text><text x="130" y="98" text-anchor="middle" fill="currentColor" font-size="12" opacity=".7">your laptop</text>
+<line x1="240" y1="80" x2="360" y2="80" stroke="currentColor" stroke-width="1.5" marker-end="url(#a)"/><text x="300" y="70" text-anchor="middle" fill="currentColor" font-size="12">stdio</text>
+<rect class="d-box2" x="360" y="40" width="200" height="80" rx="8"/><text x="460" y="76" text-anchor="middle" fill="currentColor" font-size="15">cairn serve</text><text x="460" y="98" text-anchor="middle" fill="currentColor" font-size="12" opacity=".7">child process</text>
+<line x1="560" y1="80" x2="680" y2="80" stroke="currentColor" stroke-width="1.5" marker-end="url(#a)"/>
+<rect class="d-box" x="680" y="40" width="200" height="80" rx="8"/><text x="780" y="76" text-anchor="middle" fill="currentColor" font-size="15">.cairn/graph.db</text><text x="780" y="98" text-anchor="middle" fill="currentColor" font-size="12" opacity=".7">one per repo</text>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+</svg></div>
+<p>Nothing listens on the network, except the UI on 127.0.0.1:7878 when you start it.</p>
+
+<h2 id="hosted">Hosted mode</h2>
+<div class="diagram"><svg viewBox="0 0 980 300" role="img" aria-label="Hosted mode">
+<rect class="d-box" x="10" y="20" width="200" height="56" rx="8"/><text x="110" y="53" text-anchor="middle" fill="currentColor" font-size="14">Claude (phone, web)</text>
+<rect class="d-box" x="10" y="122" width="200" height="56" rx="8"/><text x="110" y="155" text-anchor="middle" fill="currentColor" font-size="14">Gemini CLI (laptop)</text>
+<rect class="d-box" x="10" y="224" width="200" height="56" rx="8"/><text x="110" y="257" text-anchor="middle" fill="currentColor" font-size="14">your other machine</text>
+<line x1="210" y1="48" x2="320" y2="140" stroke="currentColor" marker-end="url(#a)"/><line x1="210" y1="150" x2="320" y2="150" stroke="currentColor" marker-end="url(#a)"/><line x1="210" y1="252" x2="320" y2="160" stroke="currentColor" marker-end="url(#a)"/>
+<text x="265" y="108" text-anchor="end" fill="currentColor" font-size="11">HTTPS + token</text>
+<rect class="d-lock" x="320" y="110" width="160" height="80" rx="8"/><text x="400" y="145" text-anchor="middle" fill="currentColor" font-size="14">Traefik</text><text x="400" y="166" text-anchor="middle" fill="currentColor" font-size="11" opacity=".75">TLS, rate limit</text>
+<line x1="480" y1="150" x2="570" y2="150" stroke="currentColor" marker-end="url(#a)"/><text x="525" y="140" text-anchor="middle" fill="currentColor" font-size="11">HTTP</text>
+<rect class="d-box2" x="570" y="100" width="180" height="100" rx="8"/><text x="660" y="135" text-anchor="middle" fill="currentColor" font-size="14">cairn pod</text><text x="660" y="156" text-anchor="middle" fill="currentColor" font-size="11" opacity=".75">token → tenant</text><text x="660" y="174" text-anchor="middle" fill="currentColor" font-size="11" opacity=".75">1 replica</text>
+<line x1="750" y1="130" x2="820" y2="80" stroke="currentColor" marker-end="url(#a)"/><line x1="750" y1="170" x2="820" y2="220" stroke="currentColor" marker-end="url(#a)"/>
+<rect class="d-box" x="820" y="50" width="150" height="56" rx="8"/><text x="895" y="76" text-anchor="middle" fill="currentColor" font-size="13">tenants/camille/</text><text x="895" y="94" text-anchor="middle" fill="currentColor" font-size="11" opacity=".7">graph.db</text>
+<rect class="d-box" x="820" y="194" width="150" height="56" rx="8"/><text x="895" y="220" text-anchor="middle" fill="currentColor" font-size="13">tenants/thomas/</text><text x="895" y="238" text-anchor="middle" fill="currentColor" font-size="11" opacity=".7">graph.db</text>
+</svg></div>
+<table>
+<tr><th>Piece</th><th>Where</th><th>What it does</th></tr>
+<tr><td>Tokens file</td><td>Secret <code>cairn-tokens</code>, mounted at <code>/etc/cairn/tokens</code></td><td>One <code>tenant:token</code> line per device or app. Several tokens can point to the same tenant. Remove a line and restart the pod to revoke one device.</td></tr>
+<tr><td>Tenant data</td><td>PVC <code>cairn-data</code>, at <code>/data/tenants/&lt;tenant&gt;/</code></td><td>A normal cairn <code>graph.db</code>, created on first use. It's the same format as local, so <code>cairn export</code> and the UI can read a copy.</td></tr>
+<tr><td>Owner thread</td><td>inside the pod</td><td>Keeps one open store per tenant. Connection threads hand it requests, so each SQLite file has one writer.</td></tr>
+<tr><td>Embeddings</td><td>in the pod, model cached in <code>/data/hf</code></td><td>Same local Model2Vec as on your laptop. Nothing leaves the pod.</td></tr>
+</table>
+
+<h2 id="request">One request, step by step</h2>
+<ol>
+<li>Claude on Camille's phone calls the <code>remember</code> tool. It sends <code>POST /mcp</code> with <code>Authorization: Bearer &lt;token&gt;</code> and a JSON-RPC body.</li>
+<li>Traefik terminates TLS, applies the rate limit and forwards the request to the pod. Only <code>/mcp</code> and <code>/healthz</code> are routed.</li>
+<li>cairn compares the token with every known token in constant time. No match returns <code>401</code>, and the request goes no further.</li>
+<li>The match gives the tenant, <code>camille</code>. The owner thread opens <code>/data/tenants/camille/graph.db</code> if it isn't open yet and runs the tool, exactly as local cairn would.</li>
+<li>The JSON-RPC result goes back in the HTTP response. There's no session and no streaming: each request stands alone.</li>
+</ol>
+
+<h2 id="security">What protects what</h2>
+<table>
+<tr><th>Threat</th><th>Protection</th></tr>
+<tr><td>Someone on the network reads traffic</td><td><span class="tag ok">covered</span>TLS at Traefik (Let's Encrypt).</td></tr>
+<tr><td>Someone without a token calls <code>/mcp</code></td><td><span class="tag ok">covered</span>401. Tokens are 64 hex characters, and the rate limit slows guessing.</td></tr>
+<tr><td>Camille's token reads your memory</td><td><span class="tag ok">covered</span>The token picks the tenant. Tenant names are restricted to <code>[a-z0-9-]</code>, so they can't escape their directory. A test checks this isolation.</td></tr>
+<tr><td>A lost phone</td><td><span class="tag ok">covered</span>Delete its token line and restart the pod. Her other devices keep working.</td></tr>
+<tr><td>Someone steals the disk</td><td><span class="tag warn">depends</span>Only if your storage class or node disk is encrypted.</td></tr>
+<tr><td>The server admin (you) reads her memory</td><td><span class="tag no">not covered</span>The server needs plaintext to search and embed. The end-to-end design is the fix if this matters.</td></tr>
+</table>
+<p class="muted">tinyauth isn't in front of <code>/mcp</code>: AI clients can't complete a browser login. The bearer token does that job. Keep tinyauth for anything else you expose.</p>
+
+<h2 id="setup">Setup for Camille</h2>
+<ol>
+<li>Build and push <code>deploy/Dockerfile</code>. Set the image and host in <code>deploy/k8s/cairn.yaml</code> (lines marked "change me").</li>
+<li>Make one token per client:
+<pre><code>echo "camille:$(openssl rand -hex 32)" &gt;  tokens   # Claude: one connector covers web, desktop, phone
+echo "camille:$(openssl rand -hex 32)" &gt;&gt; tokens   # Gemini CLI on her laptop
+kubectl -n cairn create secret generic cairn-tokens --from-file=tokens
+kubectl apply -f deploy/k8s/cairn.yaml</code></pre></li>
+<li><strong>Claude:</strong> Settings → Connectors → add custom connector, URL <code>https://&lt;host&gt;/mcp</code>, "No sign in", header <code>Authorization: Bearer &lt;token&gt;</code>. It syncs to her phone.</li>
+<li><strong>Gemini CLI:</strong> in <code>~/.gemini/settings.json</code>, add a server with <code>httpUrl</code> set to that URL and the same header under <code>headers</code>.</li>
+</ol>
+<p>Every client is listed in <code>deploy/README.md</code>.</p>
+
+<h2 id="limits">What doesn't work yet</h2>
+<ul>
+<li><strong>The Gemini app</strong> (phone or web) only connects to servers with OAuth sign-in. cairn has none yet.</li>
+<li><strong>Local-only features</strong> don't run in hosted mode: the UI, hooks, agent jobs, git-based staleness and PR sync. They all need your machine and its repositories.</li>
+<li><strong>Backups:</strong> the hourly local snapshots aren't set up on the server. Snapshot the PVC.</li>
+<li><strong>One replica:</strong> SQLite needs a single writer, so the Deployment uses one pod with the Recreate strategy. Expect a few seconds of downtime per deploy.</li>
+</ul>
+<footer class="muted">Based on cairn at commit 497fa09: <code>src/hosted.rs</code>, <code>src/main.rs</code>, <code>deploy/</code>.</footer>
+</main>
+</body>
+</html>
