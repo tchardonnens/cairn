@@ -377,21 +377,63 @@ fn parse_roots(msg: &Value) -> Option<PathBuf> {
         })
 }
 
+const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Read one line into `buf`, keeping at most `max` bytes. `None` at end of input;
+/// `Some(false)` when the line was longer (the rest of it is skipped, not stored).
+fn read_line_bounded(
+    input: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<Option<bool>> {
+    let n = std::io::Read::take(&mut *input, max as u64 + 1).read_until(b'\n', buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() <= max || buf.ends_with(b"\n") {
+        return Ok(Some(true));
+    }
+    loop {
+        let chunk = input.fill_buf()?;
+        if chunk.is_empty() {
+            break;
+        }
+        match chunk.iter().position(|&b| b == b'\n') {
+            Some(i) => {
+                input.consume(i + 1);
+                break;
+            }
+            None => {
+                let len = chunk.len();
+                input.consume(len);
+            }
+        }
+    }
+    Ok(Some(false))
+}
+
 pub fn serve(mut server: Server) -> std::io::Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
-    let mut line = String::new();
+    let mut line = Vec::new();
     let mut input = stdin.lock();
     loop {
         line.clear();
-        if input.read_line(&mut line)? == 0 {
-            return Ok(()); // client closed stdin
+        let fits = match read_line_bounded(&mut input, &mut line, MAX_LINE_BYTES)? {
+            None => return Ok(()), // client closed stdin
+            Some(fits) => fits,
+        };
+        if !fits {
+            let resp = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": format!("message longer than {MAX_LINE_BYTES} bytes")}});
+            writeln!(stdout, "{resp}")?;
+            stdout.flush()?;
+            continue;
         }
-        let trimmed = line.trim();
+        let trimmed = line.trim_ascii();
         if trimmed.is_empty() {
             continue;
         }
-        let parsed: Value = match serde_json::from_str(trimmed) {
+        let parsed: Value = match serde_json::from_slice(trimmed) {
             Ok(v) => v,
             Err(err) => {
                 let resp = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": format!("parse error: {err}")}});
@@ -414,6 +456,24 @@ pub fn serve(mut server: Server) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounds_line_length() {
+        let mut input = &b"0123456789\nok\n"[..];
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_line_bounded(&mut input, &mut buf, 4).unwrap(),
+            Some(false)
+        );
+        buf.clear();
+        assert_eq!(
+            read_line_bounded(&mut input, &mut buf, 4).unwrap(),
+            Some(true)
+        );
+        assert_eq!(buf, b"ok\n");
+        buf.clear();
+        assert_eq!(read_line_bounded(&mut input, &mut buf, 4).unwrap(), None);
+    }
 
     #[test]
     fn decodes_file_uris() {

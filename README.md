@@ -99,6 +99,15 @@ Put settings in `~/.config/cairn/env`. This works with every host, including Cod
 | `CAIRN_FOCUS_EVERY` | off | refresh focuses on a timer, e.g. `4h` |
 | `CAIRN_BACKUP_DIR`, `CAIRN_BACKUP_GIT` | | backup folder, and a git repository for a readable JSONL history |
 
+## Security notes
+
+Some settings send memory off your machine, by design:
+
+- **`CAIRN_BACKUP_GIT` pushes.** Each backup commits the whole graph as JSONL and runs `git push` if the repository has a remote. Use a private remote, or none.
+- **`CAIRN_EMBED=http` sends your text.** Every entity and fact goes to `CAIRN_EMBED_URL`, with `CAIRN_EMBED_API_KEY` as a bearer token. The default, `local`, sends nothing.
+- **The UI trusts local processes.** It listens on 127.0.0.1 and rejects other `Host` headers. Its per-run token only stops web pages from starting or cancelling jobs: any program on your machine can read the read API, including job logs. That's the same access as reading `graph.db` directly.
+- **Agent jobs run as you.** See [Agent jobs](#agent-jobs). Memory and GitHub text in their prompts is quoted (`> `) and marked as untrusted data, but anyone who can write to the graph can still try to steer a job. Read the prompt before you click **Run agent**.
+
 ## CLI
 
 ```

@@ -638,6 +638,17 @@ body.resizing { cursor: col-resize; user-select: none; }
 .job-chip[data-state="failed"] { border-color: var(--danger); color: var(--danger); }
 .job-dialog { width: min(900px, 92vw); max-height: 86vh; border: 1px solid var(--contour); border-radius: 12px; background: var(--paper); color: var(--granite); }
 .job-dialog::backdrop { background: color-mix(in srgb, var(--granite) 35%, transparent); }
+.job-pre.md { white-space: normal; line-height: 1.5; }
+.md > :first-child { margin-top: 0; } .md > :last-child { margin-bottom: 0; }
+.md p, .md ul, .md ol, .md pre, .md table, .md blockquote { margin: 0 0 0.6em; }
+.md ul, .md ol { padding-left: 1.4em; } .md li { margin: 0.15em 0; } .md li > p { margin: 0; }
+.md h1, .md h2, .md h3, .md h4 { font-size: 1em; margin: 0.9em 0 0.3em; }
+.md code { font-family: var(--mono); font-size: 0.92em; background: var(--paper); border-radius: 4px; padding: 0 3px; }
+.md pre { background: var(--paper); border-radius: 6px; padding: 8px; overflow: auto; white-space: pre-wrap; }
+.md pre code { padding: 0; background: none; }
+.md table { border-collapse: collapse; } .md th, .md td { border: 1px solid var(--contour); padding: 2px 8px; text-align: left; }
+.md blockquote { border-left: 3px solid var(--contour); padding-left: 10px; color: var(--slate); }
+.md a { color: var(--trail); }
 .job-pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow: auto; background: var(--mist); border-radius: 8px; padding: 10px; font-size: var(--step--1); }
 
 .latent { display: flex; flex-direction: column; overflow: hidden; }
@@ -675,3 +686,4 @@ body.resizing { cursor: col-resize; user-select: none; }
 .act-new { color: var(--slate); font-style: italic; }
 .act-more { padding: 4px 0 0 0; }
 .act-end { text-align: center; margin: 18px 0 0; }
+.job-log { margin-top: 12px; } .job-log summary { cursor: pointer; color: var(--slate); }

@@ -115,9 +115,12 @@ pub(crate) fn home(var: &str, default: &str) -> Option<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(default)))
 }
 
+/// An agent's name, its session log directory and the parser for one log.
+type Source = (&'static str, Option<PathBuf>, fn(&Path) -> Option<Session>);
+
 /// Sessions from every agent whose logs exist: Codex, Claude Code, Vibe.
 fn scan_all(since: i64, offset: i64) -> Value {
-    let sources: [(&str, Option<PathBuf>, fn(&Path) -> Option<Session>); 3] = [
+    let sources: [Source; 3] = [
         (
             "Codex",
             home("CODEX_HOME", ".codex").map(|p| p.join("sessions")),

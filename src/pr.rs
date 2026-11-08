@@ -109,7 +109,17 @@ impl PrRef {
             .take_while(char::is_ascii_digit)
             .collect();
         let number = digits.parse().ok()?;
-        (!host.is_empty() && !owner.is_empty() && !repo.is_empty()).then(|| Self {
+        // owner/repo become filesystem path segments (jobs.rs joins them), so no `.`, `..` or `-x`.
+        let safe = |seg: &str| {
+            !seg.is_empty()
+                && seg != "."
+                && seg != ".."
+                && !seg.starts_with('-')
+                && seg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+        };
+        (!host.is_empty() && safe(owner) && safe(repo)).then(|| Self {
             host: host.to_string(),
             owner: owner.to_string(),
             repo: repo.to_string(),
@@ -619,6 +629,10 @@ pub fn fetch(target: &Target, cwd: &Path) -> Option<PrInfo> {
         }
         Target::Arg { arg, repo } => {
             if let Some(a) = arg {
+                // A leading `-` would be read by gh as a flag, not a PR.
+                if a.starts_with('-') {
+                    return None;
+                }
                 cmd.arg(a);
             }
             if let Some(r) = repo {
@@ -1104,6 +1118,15 @@ mod tests {
             PrRef::parse_url("https://github.com/acme/shop/issues/12"),
             None
         );
+        for bad in [
+            "https://github.com/acme/../pull/1",
+            "https://github.com/../shop/pull/1",
+            "https://github.com/acme/./pull/1",
+            "https://github.com/acme/-x/pull/1",
+            "https://github.com/acme/a\\b/pull/1",
+        ] {
+            assert_eq!(PrRef::parse_url(bad), None, "{bad}");
+        }
         assert_eq!(
             PrRef::find_urls("Creating pull request\nhttps://github.com/acme/shop/pull/7\n"),
             vec![r(7)]
@@ -1256,5 +1279,14 @@ mod tests {
             ),
             Some("Checks: CI passing".into())
         );
+    }
+
+    #[test]
+    fn fetch_rejects_flag_like_arg() {
+        let t = Target::Arg {
+            arg: Some("--web".into()),
+            repo: None,
+        };
+        assert!(fetch(&t, Path::new(".")).is_none());
     }
 }

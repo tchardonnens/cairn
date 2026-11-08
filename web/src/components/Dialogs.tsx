@@ -1,11 +1,13 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import Markdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import { api, type Job, type Search as S, type Via } from '../api';
 import { clearSearch, runSearch, select, setQuery, toast } from '../actions';
 import { get, set, useStore } from '../store';
 import { ago, plural } from '../util';
 import { Marked, TypeIcon } from './bits';
 
-/** A native modal dialog, open while `open` is true. `onClose` runs on Esc, backdrop-less close or ×. */
+/** A native modal dialog, open while `open` is true. `onClose` runs on Esc, a click outside it, or ×. */
 function Modal({ open, onClose, className, label, children }: { open: boolean; onClose: () => void; className: string; label: string; children: ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -13,7 +15,13 @@ function Modal({ open, onClose, className, label, children }: { open: boolean; o
     if (open && !d.open) d.showModal();
     if (!open && d.open) d.close();
   }, [open]);
-  return <dialog ref={ref} className={className} aria-label={label} onClose={onClose}>{open ? children : null}</dialog>;
+  // A click on the backdrop lands on the dialog itself, outside its box.
+  const outside = (e: MouseEvent<HTMLDialogElement>) => {
+    if (e.target !== e.currentTarget) return;
+    const r = e.currentTarget.getBoundingClientRect();
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) onClose();
+  };
+  return <dialog ref={ref} className={className} aria-label={label} onClose={onClose} onClick={outside}>{open ? children : null}</dialog>;
 }
 
 // ------------------------------------------------------------------ search
@@ -115,11 +123,32 @@ export function JobDialog() {
       {d ? <>
         <h2>Job #{d.job.id} · {d.job.state}</h2>
         <p className="muted small">In <code>{d.job.cwd}</code>{d.job.log_path ? <> · log <code>{d.job.log_path}</code></> : null}</p>
-        <h3>Prompt</h3><pre className="job-pre">{d.prompt}</pre>
-        <h3>Output</h3><pre className="job-pre">{d.log || '(nothing yet)'}</pre>
+        <h3>Prompt</h3><Md text={d.prompt} />
+        <Output log={d.log} />
         <div className="actions"><button type="button" className="btn" onClick={close}>Close</button></div>
       </> : null}
     </Modal>
+  );
+}
+
+/** The agent's final answer as Markdown; the run before it (commands, tool calls) as plain log text. */
+function Output({ log }: { log: string | null }) {
+  if (!log) return <><h3>Output</h3><p className="muted">(nothing yet)</p></>;
+  // Codex ends its log with "tokens used\n<n>\n<final answer>".
+  const m = /\ntokens used\n[\d,]+\n([\s\S]*)$/.exec(log);
+  if (!m) return <><h3>Output</h3><pre className="job-pre">{log}</pre></>;
+  return <>
+    <h3>Answer</h3><Md text={m[1]} />
+    <details className="job-log"><summary>Full log</summary><pre className="job-pre">{log.slice(0, m.index)}</pre></details>
+  </>;
+}
+
+/** Agent text as Markdown. Raw HTML stays text; links open in a new tab. */
+function Md({ text }: { text: string }) {
+  return (
+    <div className="job-pre md">
+      <Markdown remarkPlugins={[remarkGfm]} components={{ a: ({ node: _, ...p }) => <a {...p} target="_blank" rel="noopener noreferrer" /> }}>{text}</Markdown>
+    </div>
   );
 }
 

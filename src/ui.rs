@@ -25,6 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -36,6 +37,29 @@ const APP_CSS: &str = include_str!("../web/dist/app.css");
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const DEFAULT_GRAPH_LIMIT: usize = 300;
+/// Connections served at once; extra ones are closed so a flood can't spawn unbounded threads.
+const MAX_CONNECTIONS: usize = 64;
+static OPEN_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// A slot in a connection counter, released on drop.
+struct ConnSlot(&'static AtomicUsize);
+
+impl ConnSlot {
+    fn acquire(count: &'static AtomicUsize, max: usize) -> Option<Self> {
+        count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < max).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| ConnSlot(count))
+    }
+}
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 pub struct Request {
     pub method: String,
@@ -115,8 +139,12 @@ pub fn run(
 
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
+            let Some(slot) = ConnSlot::acquire(&OPEN_CONNECTIONS, MAX_CONNECTIONS) else {
+                continue; // drops (closes) the stream
+            };
             let tx = tx.clone();
             std::thread::spawn(move || {
+                let _slot = slot;
                 let _ = serve_connection(stream, port, &tx);
             });
         }
@@ -154,7 +182,7 @@ fn serve_connection(
     write_response(&mut stream, &resp)
 }
 
-fn read_request(stream: &mut TcpStream) -> std::result::Result<Request, Response> {
+fn read_request(stream: impl Read) -> std::result::Result<Request, Response> {
     let bad = |m: &str| Response::error(400, m);
     let mut reader = BufReader::new(stream);
     let mut head = Vec::new();
@@ -179,10 +207,15 @@ fn read_request(stream: &mut TcpStream) -> std::result::Result<Request, Response
     let mut first = lines.next().unwrap_or("").split_whitespace();
     let method = first.next().unwrap_or("").to_string();
     let target = first.next().unwrap_or("/").to_string();
-    let mut headers = HashMap::new();
+    let mut headers: HashMap<String, String> = HashMap::new();
     for l in lines {
         if let Some((k, v)) = l.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            let (k, v) = (k.trim().to_ascii_lowercase(), v.trim().to_string());
+            // Request smuggling guard: differing Content-Length values must not collapse last-wins.
+            if k == "content-length" && headers.get(&k).is_some_and(|old| *old != v) {
+                return Err(bad("conflicting Content-Length headers"));
+            }
+            headers.insert(k, v);
         }
     }
     let len: usize = headers
@@ -1332,10 +1365,12 @@ fn prs(store: &Store) -> Result<Value> {
             .collect();
         let tail = id.strip_prefix("pr:").unwrap_or("");
         let tail = tail.rsplit('/').next().unwrap_or(tail);
-        if let Some((repo, n)) = tail.rsplit_once(['#', '-']) {
-            if !repo.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) {
-                keys.push(format!("{repo}#{n}").to_lowercase());
-            }
+        if let Some((repo, n)) = tail.rsplit_once(['#', '-'])
+            && !repo.is_empty()
+            && !n.is_empty()
+            && n.bytes().all(|b| b.is_ascii_digit())
+        {
+            keys.push(format!("{repo}#{n}").to_lowercase());
         }
         if keys.is_empty() {
             continue;
@@ -1444,6 +1479,26 @@ mod tests {
             ],
         );
         assert!(check_origin(&same, 7878).is_ok());
+    }
+
+    #[test]
+    fn caps_connections() {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let a = ConnSlot::acquire(&COUNT, 2).unwrap();
+        let _b = ConnSlot::acquire(&COUNT, 2).unwrap();
+        assert!(ConnSlot::acquire(&COUNT, 2).is_none());
+        drop(a);
+        assert!(ConnSlot::acquire(&COUNT, 2).is_some());
+        assert_eq!(COUNT.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn rejects_conflicting_content_length() {
+        let raw = |cl: &str| format!("POST / HTTP/1.1\r\nHost: x\r\n{cl}\r\nab");
+        let r = read_request(raw("Content-Length: 2\r\ncontent-length: 0\r\n").as_bytes());
+        assert_eq!(r.err().map(|e| e.status), Some(400));
+        let ok = read_request(raw("Content-Length: 2\r\nContent-Length: 2\r\n").as_bytes());
+        assert_eq!(ok.ok().map(|r| r.body), Some(b"ab".to_vec()));
     }
 
     #[test]
