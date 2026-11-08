@@ -113,14 +113,24 @@ fn run() -> db::Result<ExitCode> {
     match cmd {
         "serve" if sflag(rest, "--http").is_some() => {
             let addr = sflag(rest, "--http").expect("checked");
-            let Some(tokens_file) = std::env::var_os("CAIRN_TOKENS_FILE") else {
-                eprintln!("cairn serve --http needs CAIRN_TOKENS_FILE");
-                return Ok(ExitCode::from(2));
+            let oauth = cairn::oauth::Oauth::from_env()?;
+            // The tokens file is optional once OAuth is on: either lock is enough.
+            let tokens_file = std::env::var_os("CAIRN_TOKENS_FILE")
+                .filter(|f| oauth.is_none() || std::path::Path::new(f).exists());
+            let tokens = match &tokens_file {
+                Some(f) => std::fs::read_to_string(f)
+                    .map_err(|e| e.to_string())
+                    .and_then(|t| hosted::parse_tokens(&t))
+                    .map_err(|e| format!("{}: {e}", std::path::Path::new(f).display()))?,
+                None if oauth.is_some() => Vec::new(),
+                None => {
+                    eprintln!("cairn serve --http needs CAIRN_TOKENS_FILE or CAIRN_OAUTH_ISSUER");
+                    return Ok(ExitCode::from(2));
+                }
             };
-            let tokens = std::fs::read_to_string(&tokens_file)
-                .map_err(|e| e.to_string())
-                .and_then(|t| hosted::parse_tokens(&t))
-                .map_err(|e| format!("{}: {e}", std::path::Path::new(&tokens_file).display()))?;
+            if oauth.is_some() {
+                cairn::log(format_args!("oauth on, {} static tokens", tokens.len()));
+            }
             let data = std::env::var_os("CAIRN_DATA")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(db::data_dir);
@@ -128,7 +138,7 @@ fn run() -> db::Result<ExitCode> {
             hosted::serve(
                 listener,
                 data,
-                tokens,
+                hosted::Auth { tokens, oauth },
                 EmbedHandle::load_in_background(),
                 |url| cairn::log(format_args!("hosted MCP on {url}")),
             )?;

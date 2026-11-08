@@ -29,6 +29,7 @@ pub mod index;
 pub mod jobs;
 pub mod latent;
 pub mod mcp;
+pub mod oauth;
 pub mod pr;
 pub mod search;
 pub mod store;

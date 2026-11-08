@@ -73,6 +73,8 @@ pub struct Response {
     pub status: u16,
     pub content_type: &'static str,
     pub body: Vec<u8>,
+    /// `WWW-Authenticate` on a 401; plain `Bearer` when `None`.
+    pub www_authenticate: Option<String>,
 }
 
 impl Response {
@@ -81,6 +83,7 @@ impl Response {
             status,
             content_type: "application/json; charset=utf-8",
             body: v.to_string().into_bytes(),
+            www_authenticate: None,
         }
     }
     pub(crate) fn error(status: u16, msg: impl Into<String>) -> Self {
@@ -91,6 +94,7 @@ impl Response {
             status: 200,
             content_type,
             body: body.as_bytes().to_vec(),
+            www_authenticate: None,
         }
     }
 }
@@ -290,10 +294,10 @@ pub(crate) fn write_response(stream: &mut TcpStream, r: &Response) -> std::io::R
         _ => "Error",
     };
     // The style hash is TanStack Charts' `style="display:block;overflow:visible"` on each chart SVG; only that exact string is allowed.
-    let auth = if r.status == 401 {
-        "WWW-Authenticate: Bearer\r\n"
-    } else {
-        ""
+    let auth = match (r.status, &r.www_authenticate) {
+        (401, Some(v)) => format!("WWW-Authenticate: {v}\r\n"),
+        (401, None) => "WWW-Authenticate: Bearer\r\n".to_string(),
+        _ => String::new(),
     };
     let head = format!(
         "HTTP/1.1 {} {reason}\r\n{auth}Content-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\
@@ -341,6 +345,7 @@ pub fn handle(store: &mut Store, st: &mut UiState, req: &Request) -> Response {
                 status: 200,
                 content_type: "text/html; charset=utf-8",
                 body: INDEX_HTML.replace("{{TOKEN}}", &st.token).into_bytes(),
+                www_authenticate: None,
             };
         }
         ("GET", "/app.css") => return Response::text("text/css; charset=utf-8", APP_CSS),
