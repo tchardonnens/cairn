@@ -1305,32 +1305,13 @@ fn focuses(store: &Store) -> Result<Value> {
 
 /// A PR's state: its synced `State:` fact, else a hand-written fact that says it merged
 /// or closed. `None` means still open as far as memory knows.
+/// A PR's state as GitHub last reported it (`pr sync` keeps it current); `None` if never checked.
 fn pr_state(store: &Store, id: &str) -> Result<Option<String>> {
-    if let Some(s) = crate::pr::current_state(store, id)? {
-        return Ok(Some(s.label().to_string()));
-    }
-    // shortcut: guesses from free-text facts, until every PR carries a synced State: fact.
-    let facts: Vec<String> = store
-        .conn
-        .prepare_cached(
-            "SELECT lower(text) FROM observations WHERE node_id = ?1 AND valid_to IS NULL",
-        )?
-        .query_map([id], |r| r.get(0))?
-        .collect::<std::result::Result<_, _>>()?;
-    for f in &facts {
-        let head: String = f.chars().take(60).collect();
-        if head.starts_with("merged") || head.contains(": merged") {
-            return Ok(Some("merged".into()));
-        }
-        if head.starts_with("closed") {
-            return Ok(Some("closed".into()));
-        }
-    }
-    Ok(None)
+    Ok(crate::pr::current_state(store, id)?.map(|s| s.label().to_string()))
 }
 
-/// PR state keyed by lowercase `repo#number`, from the PR's URL aliases and its id
-/// (`pr:owner/repo#12`, `pr:repo#12`, `pr:repo-12`), so the UI can badge any PR link.
+/// PR state keyed by lowercase `repo#number`, so the UI can badge any PR link.
+/// Unchecked PRs are left out: no icon beats a wrong one.
 fn prs(store: &Store) -> Result<Value> {
     let rows: Vec<(String, Option<String>)> = store
         .conn
@@ -1359,7 +1340,9 @@ fn prs(store: &Store) -> Result<Value> {
         if keys.is_empty() {
             continue;
         }
-        let state = pr_state(store, &id)?.unwrap_or_else(|| "open".into());
+        let Some(state) = pr_state(store, &id)? else {
+            continue;
+        };
         for k in keys {
             out.insert(k, json!(state));
         }

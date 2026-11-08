@@ -737,7 +737,7 @@ fn prs_lists_state_by_repo_and_number() {
     ui.agent(
         "remember",
         json!({"entities": [{"id": "pr:dashboard-123", "type": "pr"}],
-               "observations": [{"entity": "pr:dashboard-123", "text": "Merged on Monday."}]}),
+               "observations": [{"entity": "pr:dashboard-123", "text": "State: merged"}]}),
     )
     .unwrap();
     let r = http(ui.port, "GET", "/api/prs", &[], "");

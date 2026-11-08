@@ -813,8 +813,9 @@ pub fn current_state(store: &Store, pr_id: &str) -> Result<Option<PrState>> {
 /// Record what we know about a PR. Returns a one-line description of what changed.
 pub fn record(store: &mut Store, info: &PrInfo) -> Result<String> {
     let pr = &info.pr;
-    let id = pr.id();
     let url = pr.url();
+    // An entity already standing for this PR (any id) is updated, not duplicated.
+    let id = store.resolve(&url)?.unwrap_or_else(|| pr.id());
     let exists = store.resolve(&id)?.is_some();
     let (project, new_project) = project_for(store, pr)?;
 
@@ -959,25 +960,81 @@ pub fn record(store: &mut Store, info: &PrInfo) -> Result<String> {
     ))
 }
 
-/// PRs still moving (draft, open, in review), with their URLs.
+/// PRs worth asking GitHub about: still moving (draft, open, in review) or never checked.
+/// Covers every PR entity, also ones saved by hand as `pr:repo-12` with no URL.
 pub fn active(store: &Store) -> Result<Vec<(String, PrRef)>> {
-    let mut stmt = store.conn.prepare_cached(
-        "SELECT n.id, a.alias FROM nodes n JOIN aliases a ON a.node_id = n.id
-         WHERE n.type = ?1 AND a.alias LIKE 'http%/pull/%'",
-    )?;
-    let rows: Vec<(String, String)> = stmt
-        .query_map([PR_TYPE], |r| Ok((r.get(0)?, r.get(1)?)))?
+    let ids: Vec<String> = store
+        .conn
+        .prepare_cached("SELECT id FROM nodes WHERE lower(type) IN ('pr', ?1)")?
+        .query_map([PR_TYPE], |r| r.get(0))?
         .collect::<std::result::Result<_, _>>()?;
     let mut out = Vec::new();
-    for (id, alias) in rows {
+    for id in ids {
         if current_state(store, &id)?.is_none_or(PrState::is_active)
-            && let Some(r) = PrRef::parse_url(&alias)
-            && !out.iter().any(|(i, _)| *i == id)
+            && let Some(r) = pr_ref(store, &id)?
         {
             out.push((id, r));
         }
     }
     Ok(out)
+}
+
+/// Where a PR entity lives on GitHub: its URL alias, else `owner/repo#12`, `repo#12` or
+/// `repo-12` in its id or aliases, with the owner taken from another PR of that repo.
+pub fn pr_ref(store: &Store, id: &str) -> Result<Option<PrRef>> {
+    let aliases: Vec<String> = store
+        .conn
+        .prepare_cached("SELECT alias FROM aliases WHERE node_id = ?1")?
+        .query_map([id], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    if let Some(r) = aliases.iter().find_map(|a| PrRef::parse_url(a)) {
+        return Ok(Some(r));
+    }
+    let names = std::iter::once(id.strip_prefix("pr:").unwrap_or(id))
+        .chain(aliases.iter().map(String::as_str));
+    for name in names {
+        let head = name.split_whitespace().next().unwrap_or("");
+        let Some((path, n)) = head.rsplit_once(['#', '-']) else {
+            continue;
+        };
+        let Ok(number) = n.parse::<u64>() else {
+            continue;
+        };
+        let (owner, repo) = match path.split_once('/') {
+            Some((o, r)) => (Some(o.to_string()), r),
+            None => (None, path),
+        };
+        if repo.is_empty() || repo.contains('/') {
+            continue;
+        }
+        let owner = match owner {
+            Some(o) => Some(o),
+            None => owner_of(store, repo)?,
+        };
+        if let Some(owner) = owner {
+            return Ok(Some(PrRef {
+                host: "github.com".into(),
+                owner,
+                repo: repo.to_string(),
+                number,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// The GitHub owner of `repo`, from any PR URL of that repo already in memory.
+fn owner_of(store: &Store, repo: &str) -> Result<Option<String>> {
+    let urls: Vec<String> = store
+        .conn
+        .prepare_cached("SELECT alias FROM aliases WHERE alias LIKE 'https://github.com/%/pull/%'")?
+        .query_map([], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    Ok(urls
+        .iter()
+        .filter_map(|u| PrRef::parse_url(u))
+        .find(|r| r.repo.eq_ignore_ascii_case(repo))
+        .map(|r| r.owner))
 }
 
 /// Re-check every active PR with gh. Returns how many changed.
@@ -989,9 +1046,22 @@ pub fn sync(store: &mut Store, cwd: &Path) -> Result<Vec<String>> {
             current_state(store, &id)?,
             prefixed_fact(store, &id, CHECKS_PREFIX)?.map(|(_, t)| t),
         );
-        if let Some(info) = fetch(&Target::Ref(r), cwd)
+        if let Some(info) = fetch(&Target::Ref(r.clone()), cwd)
             && (info.state, info.checks.clone()) != before
         {
+            if store.resolve(&r.url())?.is_none() {
+                store.remember(&RememberIn {
+                    entities: vec![EntityIn {
+                        id: id.clone(),
+                        name: None,
+                        kind: None,
+                        summary: None,
+                        aliases: vec![r.url()],
+                        pinned: None,
+                    }],
+                    ..Default::default()
+                })?;
+            }
             changed.push(record(store, &info)?);
         }
     }
