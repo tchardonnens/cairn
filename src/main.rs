@@ -2,13 +2,16 @@ use cairn::brief::{DEFAULT_BUDGET_TOKENS, brief};
 use cairn::embed::{self, EmbedHandle};
 use cairn::search::{Filter, Mode, OneOrMany};
 use cairn::store::RecallOpts;
-use cairn::{db, git, hooks, mcp};
+use cairn::{db, git, hooks, hosted, mcp};
 use std::process::ExitCode;
 
 const USAGE: &str = "cairn: knowledge graph memory for AI agents
 
 USAGE:
   cairn serve                   Run the MCP server on stdio
+  cairn serve --http ADDR       Hosted MCP over HTTP (e.g. 0.0.0.0:8080), one graph per tenant:
+                                tokens from CAIRN_TOKENS_FILE (lines of tenant:token), data in
+                                CAIRN_DATA/tenants/<tenant>/graph.db. Put TLS in front of it.
   cairn brief [--budget N]      Print the session brief (N tokens, default 2000)
   cairn recall [query] [--mode hybrid|exact|keyword|semantic] [--type T] [--namespace NS]
                [--source PATH] [--related-to ID] [--since 7d] [--case-sensitive] [--depth N] [--budget N]
@@ -108,6 +111,28 @@ fn run() -> db::Result<ExitCode> {
     let cmd = args.first().map(String::as_str).unwrap_or("help");
     let rest = &args[args.len().min(1)..];
     match cmd {
+        "serve" if sflag(rest, "--http").is_some() => {
+            let addr = sflag(rest, "--http").expect("checked");
+            let Some(tokens_file) = std::env::var_os("CAIRN_TOKENS_FILE") else {
+                eprintln!("cairn serve --http needs CAIRN_TOKENS_FILE");
+                return Ok(ExitCode::from(2));
+            };
+            let tokens = std::fs::read_to_string(&tokens_file)
+                .map_err(|e| e.to_string())
+                .and_then(|t| hosted::parse_tokens(&t))
+                .map_err(|e| format!("{}: {e}", std::path::Path::new(&tokens_file).display()))?;
+            let data = std::env::var_os("CAIRN_DATA")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(db::data_dir);
+            let listener = std::net::TcpListener::bind(&addr)?;
+            hosted::serve(
+                listener,
+                data,
+                tokens,
+                EmbedHandle::load_in_background(),
+                |url| cairn::log(format_args!("hosted MCP on {url}")),
+            )?;
+        }
         "serve" => {
             // The model loads in the background right away; searches skip the semantic
             // channel until it's ready. The store opens on the first tool call, once the

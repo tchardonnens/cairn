@@ -38,14 +38,14 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const DEFAULT_GRAPH_LIMIT: usize = 300;
 /// Connections served at once; extra ones are closed so a flood can't spawn unbounded threads.
-const MAX_CONNECTIONS: usize = 64;
+pub(crate) const MAX_CONNECTIONS: usize = 64;
 static OPEN_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 
 /// A slot in a connection counter, released on drop.
-struct ConnSlot(&'static AtomicUsize);
+pub(crate) struct ConnSlot(&'static AtomicUsize);
 
 impl ConnSlot {
-    fn acquire(count: &'static AtomicUsize, max: usize) -> Option<Self> {
+    pub(crate) fn acquire(count: &'static AtomicUsize, max: usize) -> Option<Self> {
         count
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < max).then_some(n + 1)
@@ -76,14 +76,14 @@ pub struct Response {
 }
 
 impl Response {
-    fn json(status: u16, v: Value) -> Self {
+    pub(crate) fn json(status: u16, v: Value) -> Self {
         Self {
             status,
             content_type: "application/json; charset=utf-8",
             body: v.to_string().into_bytes(),
         }
     }
-    fn error(status: u16, msg: impl Into<String>) -> Self {
+    pub(crate) fn error(status: u16, msg: impl Into<String>) -> Self {
         Self::json(status, json!({"error": msg.into()}))
     }
     fn text(content_type: &'static str, body: &str) -> Self {
@@ -182,7 +182,7 @@ fn serve_connection(
     write_response(&mut stream, &resp)
 }
 
-fn read_request(stream: impl Read) -> std::result::Result<Request, Response> {
+pub(crate) fn read_request(stream: impl Read) -> std::result::Result<Request, Response> {
     let bad = |m: &str| Response::error(400, m);
     let mut reader = BufReader::new(stream);
     let mut head = Vec::new();
@@ -274,10 +274,12 @@ fn check_origin(req: &Request, port: u16) -> std::result::Result<(), Response> {
     Ok(())
 }
 
-fn write_response(stream: &mut TcpStream, r: &Response) -> std::io::Result<()> {
+pub(crate) fn write_response(stream: &mut TcpStream, r: &Response) -> std::io::Result<()> {
     let reason = match r.status {
         200 => "OK",
+        202 => "Accepted",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -288,8 +290,13 @@ fn write_response(stream: &mut TcpStream, r: &Response) -> std::io::Result<()> {
         _ => "Error",
     };
     // The style hash is TanStack Charts' `style="display:block;overflow:visible"` on each chart SVG; only that exact string is allowed.
+    let auth = if r.status == 401 {
+        "WWW-Authenticate: Bearer\r\n"
+    } else {
+        ""
+    };
     let head = format!(
-        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\
+        "HTTP/1.1 {} {reason}\r\n{auth}Content-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\
          Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
          Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-hashes' 'sha256-o/Uyw7zLo4J8BUBBgP512YM+8EomgU1+Z2HO2gZtb3E='; img-src 'self' data:; \
          connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n",

@@ -13,6 +13,7 @@
 //! - [`attention`]: rules over the graph for what needs doing; [`jobs`]: agents run on them
 //! - [`usage`]: how much cairn gets used (graph activity, session logs)
 //! - [`ui`]: local web UI to see and edit the graph (`cairn ui`)
+//! - [`hosted`]: MCP over HTTP, one SQLite file per tenant (`cairn serve --http`)
 
 pub mod activity;
 pub mod attention;
@@ -23,6 +24,7 @@ pub mod db;
 pub mod embed;
 pub mod git;
 pub mod hooks;
+pub mod hosted;
 pub mod index;
 pub mod jobs;
 pub mod latent;

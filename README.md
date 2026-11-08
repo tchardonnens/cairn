@@ -99,6 +99,10 @@ Put settings in `~/.config/cairn/env`. This works with every host, including Cod
 | `CAIRN_FOCUS_EVERY` | off | refresh focuses on a timer, e.g. `4h` |
 | `CAIRN_BACKUP_DIR`, `CAIRN_BACKUP_GIT` | | backup folder, and a git repository for a readable JSONL history |
 
+## Hosted (several devices, several people)
+
+`cairn serve --http 0.0.0.0:8080` serves MCP over HTTP at `/mcp`, for agents that can't run a local binary (Claude on the web or phone, Gemini CLI on another machine). Each tenant gets its own SQLite file in `$CAIRN_DATA/tenants/<tenant>/graph.db`. `CAIRN_TOKENS_FILE` lists `tenant:token` lines, one token per device or app; a request's bearer token picks the tenant. Put TLS in front of it: the server sees memory in plaintext. See [deploy/README.md](deploy/README.md) for the Docker image, Kubernetes and Traefik manifests, and client setup.
+
 ## Security notes
 
 Some settings send memory off your machine, by design:
@@ -113,6 +117,7 @@ Some settings send memory off your machine, by design:
 ```
 cairn recall [query] [--type T] [--related-to ID] [--since 7d] …
 cairn ui [--open] [--no-jobs]
+cairn serve --http ADDR
 cairn next | run <key> | dismiss <key> | jobs [list | show <n> | cancel <n>]
 cairn pr list [--all] | pr record <url> | pr sync
 cairn backup [list | restore latest] | export [--out FILE]
