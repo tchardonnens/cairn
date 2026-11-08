@@ -306,6 +306,19 @@ pub fn handle(store: &mut Store, st: &mut UiState, req: &Request) -> Response {
         ("GET", "/app.css") => return Response::text("text/css; charset=utf-8", APP_CSS),
         ("GET", "/api/stats") => stats(store, st),
         ("GET", "/api/usage") => crate::usage::usage(store),
+        ("GET", "/api/activity") => project_scope(store, &req.query).and_then(|scope| {
+            let limit = req
+                .query
+                .get("limit")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(60);
+            crate::activity::activity(
+                store,
+                scope.as_deref(),
+                req.query.get("before").map(String::as_str),
+                usize::clamp(limit, 1, 500),
+            )
+        }),
         ("GET", "/api/latent") => project_scope(store, &req.query)
             .and_then(|scope| crate::latent::latent(store, scope.as_deref())),
         ("GET", "/api/version") => version(store, st),
@@ -315,6 +328,7 @@ pub fn handle(store: &mut Store, st: &mut UiState, req: &Request) -> Response {
         ("GET", "/api/overview") => overview(store, &req.query),
         ("GET", "/api/projects") => projects(store),
         ("GET", "/api/timeline") => timeline(store, &req.query),
+        ("GET", "/api/prs") => prs(store),
         ("GET", "/api/focuses") => focuses(store),
         ("GET", "/api/attention") => attention(store, &req.query),
         ("GET", "/api/job") => job_detail(store, &req.query),
@@ -1313,6 +1327,44 @@ fn pr_state(store: &Store, id: &str) -> Result<Option<String>> {
         }
     }
     Ok(None)
+}
+
+/// PR state keyed by lowercase `repo#number`, from the PR's URL aliases and its id
+/// (`pr:owner/repo#12`, `pr:repo#12`, `pr:repo-12`), so the UI can badge any PR link.
+fn prs(store: &Store) -> Result<Value> {
+    let rows: Vec<(String, Option<String>)> = store
+        .conn
+        .prepare_cached(
+            "SELECT n.id, group_concat(a.alias, char(10)) FROM nodes n
+               LEFT JOIN aliases a ON a.node_id = n.id AND a.alias LIKE 'http%'
+              WHERE lower(n.type) IN ('pr', ?1) GROUP BY n.id",
+        )?
+        .query_map([crate::pr::PR_TYPE], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    let mut out = serde_json::Map::new();
+    for (id, aliases) in rows {
+        let mut keys: Vec<String> = aliases
+            .iter()
+            .flat_map(|a| a.lines())
+            .filter_map(crate::pr::PrRef::parse_url)
+            .map(|r| format!("{}#{}", r.repo, r.number).to_lowercase())
+            .collect();
+        let tail = id.strip_prefix("pr:").unwrap_or("");
+        let tail = tail.rsplit('/').next().unwrap_or(tail);
+        if let Some((repo, n)) = tail.rsplit_once(['#', '-']) {
+            if !repo.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) {
+                keys.push(format!("{repo}#{n}").to_lowercase());
+            }
+        }
+        if keys.is_empty() {
+            continue;
+        }
+        let state = pr_state(store, &id)?.unwrap_or_else(|| "open".into());
+        for k in keys {
+            out.insert(k, json!(state));
+        }
+    }
+    Ok(Value::Object(out))
 }
 
 fn overview(store: &Store, q: &HashMap<String, String>) -> Result<Value> {

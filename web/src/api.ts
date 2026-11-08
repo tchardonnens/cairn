@@ -81,6 +81,14 @@ export const withProgressDefaults = (p: Partial<JobProgress> & Pick<JobProgress,
 /** One embedding: an entity (`name` is its name) or a current fact (`name` is the fact's text, `id` its entity). */
 export interface Latent { points: { id: string; name: string; type: string; kind: 'entity' | 'fact'; fact?: number; x: number; y: number }[]; explained: number[]; model?: string; error?: string }
 
+/** One change to memory, for the Activity feed. `kind` says what happened. */
+export interface ActivityEvent {
+  ts: Ts; key: string; kind: 'entity' | 'fact' | 'retired' | 'link' | 'unlink';
+  entity: { id: string; name: string; type: string };
+  text?: string; replaces?: string; rel?: string; other?: { id: string; name: string; type: string };
+}
+export interface Activity { events: ActivityEvent[]; next: string | null }
+
 export interface Usage {
   since: Ts | null;
   graph: { entities: number; live: number; superseded: number; relations: number; reads: number;

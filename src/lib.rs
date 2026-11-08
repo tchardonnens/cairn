@@ -14,6 +14,7 @@
 //! - [`usage`]: how much cairn gets used (graph activity, session logs)
 //! - [`ui`]: local web UI to see and edit the graph (`cairn ui`)
 
+pub mod activity;
 pub mod attention;
 pub mod backup;
 pub mod brief;

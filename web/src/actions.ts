@@ -61,13 +61,14 @@ export async function loadTimeline() {
 export async function refresh() {
   await loadProjects();
   const q = scopeQuery(get().project ?? '');
-  const [overview, attention, stats] = await Promise.all([
+  const [overview, attention, stats, prs] = await Promise.all([
     api<Overview>('/api/overview' + q).catch(() => null),
     api<Attention>('/api/attention' + q).catch(() => null),
     api<Stats>('/api/stats').catch(() => null),
+    api<Record<string, string>>('/api/prs').catch(() => get().prs),
     loadGraph(), loadNode(), loadTimeline(),
   ]);
-  set({ overview, attention, stats });
+  set({ overview, attention, stats, prs });
   if (get().query.trim()) await runSearch();
 }
 

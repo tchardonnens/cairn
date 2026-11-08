@@ -9,6 +9,7 @@ import { JobDialog, SearchDialog, Toast } from './Dialogs';
 import { Latent } from './Latent';
 import { MapView } from './MapView';
 import { openChecks, Panel } from './Panel';
+import { Activity } from './Activity';
 import { openFocusCount, Today } from './Today';
 import { Usage } from './Usage';
 
@@ -35,7 +36,7 @@ export function App() {
       <main className="layout">
         <Nav />
         <section className="map" aria-label="Memory map">
-          {tab === 'timeline' ? <Today /> : tab === 'usage' ? <Usage /> : tab === 'latent' ? <Latent /> : null}
+          {tab === 'timeline' ? <Today /> : tab === 'usage' ? <Usage /> : tab === 'latent' ? <Latent /> : tab === 'activity' ? <Activity /> : null}
           <MapView hidden={tab !== 'map'} />
         </section>
         <PanelResize />
@@ -103,6 +104,7 @@ const NAV: { cat: string; tabs: { id: Tab; label: string; icon: string[] }[] }[]
   { cat: 'Work', tabs: [{ id: 'timeline', label: 'Today', icon: ['M4 5h16v15H4z', 'M4 10h16', 'M8 3v4', 'M16 3v4', 'M8 14h3'] }] },
   { cat: 'Memory', tabs: [
     { id: 'map', label: 'Map', icon: ['M9 4L3 6.5v13.5l6-2.5 6 2.5 6-2.5V4l-6 2.5z', 'M9 4v13.5', 'M15 6.5V20'] },
+    { id: 'activity', label: 'Activity', icon: ['M3 12h4l3-8 4 16 3-8h4'] },
     { id: 'latent', label: 'Latent space', icon: ['M6 7a2 2 0 1 0 0-.01', 'M17 6a2 2 0 1 0 0-.01', 'M11 13a2 2 0 1 0 0-.01', 'M7 18a2 2 0 1 0 0-.01', 'M18 17a2 2 0 1 0 0-.01'] },
   ] },
   { cat: 'Insights', tabs: [{ id: 'usage', label: 'Usage', icon: ['M3 21h18', 'M6 21v-7', 'M11 21V5', 'M16 21v-10', 'M21 21v-4'] }] },

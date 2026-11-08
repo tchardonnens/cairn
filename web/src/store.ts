@@ -2,8 +2,8 @@ import { useSyncExternalStore } from 'react';
 import type { Attention, Entity, Focuses, JobProgress, Overview, Projects, Search, Stats, Timeline } from './api';
 import { readSaved } from './util';
 
-export type Tab = 'timeline' | 'map' | 'latent' | 'usage';
-const TABS: Tab[] = ['timeline', 'map', 'latent', 'usage'];
+export type Tab = 'timeline' | 'map' | 'activity' | 'latent' | 'usage';
+const TABS: Tab[] = ['timeline', 'map', 'activity', 'latent', 'usage'];
 const savedTab = readSaved('cairn.tab');
 
 export interface State {
@@ -16,6 +16,7 @@ export interface State {
   timeline: Timeline | null;
   focuses: Focuses | null;
   jobProgress: JobProgress | null;
+  prs: Record<string, string>; // lowercase `repo#number` -> PR state
   sel: string | null;        // selected entity id
   node: Entity | null;       // its details
   overviewOpen: boolean;
@@ -35,7 +36,7 @@ export interface State {
 let state: State = {
   tab: TABS.find((t) => t === savedTab) ?? 'timeline',
   project: readSaved('cairn.project'),
-  projects: null, stats: null, overview: null, attention: null, timeline: null, focuses: null, jobProgress: null,
+  projects: null, stats: null, overview: null, attention: null, timeline: null, focuses: null, jobProgress: null, prs: {},
   sel: null, node: null, overviewOpen: false, focus: null,
   query: '', search: null, matches: null, searchOpen: false,
   hidden: new Set(JSON.parse(readSaved('cairn.hidden') || '["issue","pull_request"]') as string[]),
@@ -54,4 +55,4 @@ export function useStore<T>(pick: (s: State) => T): T {
   return useSyncExternalStore(subscribe, () => pick(state));
 }
 
-export const memoryTab = (s: State = state) => s.tab === 'map' || s.tab === 'latent';
+export const memoryTab = (s: State = state) => s.tab === 'map' || s.tab === 'activity' || s.tab === 'latent';

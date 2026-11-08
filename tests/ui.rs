@@ -666,3 +666,81 @@ fn usage_reports_daily_activity_and_types() {
     );
     assert_eq!(g["types"][0], json!({"type": "service", "count": 2}));
 }
+
+#[test]
+fn activity_lists_every_change_newest_first_in_pages() {
+    let ui = start();
+    let p = ui.port;
+    ui.agent(
+        "remember",
+        json!({
+            "entities": [{"id": "svc:auth", "name": "Auth service", "type": "service"}],
+            "observations": [{"entity": "svc:auth", "text": "Tokens last 1h"}],
+            "relations": [{"from": "svc:auth", "rel": "depends_on", "to": "db:users"}]
+        }),
+    )
+    .unwrap();
+    let fact =
+        http(p, "GET", "/api/node?id=svc:auth", &[], "").json()["fact_list"][0]["id"].clone();
+    ui.agent(
+        "supersede",
+        json!({"fact_id": fact, "new_text": "Tokens last 15 min"}),
+    )
+    .unwrap();
+
+    let all = http(p, "GET", "/api/activity", &[], "").json();
+    let ev = all["events"].as_array().unwrap();
+    let kinds: Vec<&str> = ev.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    for k in ["entity", "fact", "link"] {
+        assert!(kinds.contains(&k), "{k} missing: {all}");
+    }
+    assert!(
+        ev.windows(2)
+            .all(|w| w[0]["ts"].as_i64() >= w[1]["ts"].as_i64()),
+        "newest first"
+    );
+    let upd = ev
+        .iter()
+        .find(|e| e["replaces"] == "Tokens last 1h")
+        .expect("the update names the old text");
+    assert_eq!(upd["text"], "Tokens last 15 min");
+    let link = ev.iter().find(|e| e["kind"] == "link").unwrap();
+    assert_eq!(
+        (link["rel"].as_str(), link["other"]["id"].as_str()),
+        (Some("depends_on"), Some("db:users"))
+    );
+
+    // Paging with `before` walks the same events without gaps or repeats.
+    let mut seen = Vec::new();
+    let mut before = String::new();
+    loop {
+        let page = http(p, "GET", &format!("/api/activity?limit=2{before}"), &[], "").json();
+        seen.extend(
+            page["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["key"].clone()),
+        );
+        match page["next"].as_str() {
+            Some(n) => before = format!("&before={n}"),
+            None => break,
+        }
+    }
+    let keys: Vec<Value> = ev.iter().map(|e| e["key"].clone()).collect();
+    assert_eq!(seen, keys);
+}
+
+#[test]
+fn prs_lists_state_by_repo_and_number() {
+    let ui = start();
+    ui.agent(
+        "remember",
+        json!({"entities": [{"id": "pr:dashboard-123", "type": "pr"}],
+               "observations": [{"entity": "pr:dashboard-123", "text": "Merged on Monday."}]}),
+    )
+    .unwrap();
+    let r = http(ui.port, "GET", "/api/prs", &[], "");
+    let v: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(v["dashboard#123"], "merged", "{}", r.body);
+}
