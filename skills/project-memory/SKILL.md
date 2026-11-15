@@ -51,8 +51,3 @@ A focus (`focus:<slug>`, type `focus`) is one thread of work the user is driving
 - A fact changed? `supersede` it by `#id` with `new_text`. Don't add a contradicting fact next to it.
 - A ⚠ stale fact you re-checked and found still true: `confirm` its id. Found false: `supersede` it.
 - Saved something wrong or that should never have been stored: `forget` it.
-
-## Showing memory to the user
-
-If the user wants to see, browse or correct what is remembered, start the local UI and give them the address it prints:
-`${CLAUDE_PLUGIN_ROOT}/scripts/cairn ui --open` (if that variable isn't expanded, the launcher is `scripts/cairn` two directories above this file). Run it in the background: it keeps serving until stopped.

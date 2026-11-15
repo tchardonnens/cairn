@@ -1,6 +1,6 @@
 //! Backups: consistent snapshots of a graph, taken only when memory changed.
 //!
-//! - **When:** the MCP server and the UI check every few minutes and snapshot once the
+//! - **When:** the MCP server checks every few minutes and snapshots once the
 //!   interval (default 1 hour) has passed *and* the write counter moved. Every change
 //!   to the graph goes through some cairn process, so no separate daemon is needed:
 //!   nothing can change while no cairn process runs.

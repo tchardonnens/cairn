@@ -83,29 +83,6 @@ Nothing waits for the model:
 - Facts are embedded with their entity's name ("Auth service: refresh tokens rotate on every use"), so a fact is understood in context.
 - Changing the model re-embeds everything automatically. `cairn reindex` does it eagerly.
 
-## The UI in detail
-
-```bash
-cairn ui            # http://cairn.localhost:7878, from inside the project
-cairn ui --open     # and open the browser
-```
-
-A local page that draws the graph as a map. Each entity is a badge sized by how connected it is, with an icon for its type and its title underneath. The layout reserves room for every title, so none overlap a neighbour, and fitting the view never shrinks titles below a readable size: a graph too dense for the screen stays readable and you pan to the rest. Types are free-form, so icons are matched by keyword: `db`, `postgres` and `datastore` all get the database icon, and `microservice` gets the service icon. The set covers services, databases, tables, endpoints, modules, packages, files, code, people, teams, decisions, conventions, concepts, queues, external providers, config, jobs, tests, warnings, docs, repos, secrets, security, metrics and UI; anything else gets a neutral icon. A lichen dot marks entities holding stale facts, and a pin marks pinned ones.
-
-The page opens on **Today**: one card per *focus*, a thread of work you're driving now (an entity of type `focus`). Each card shows only the focus's `Status:`, `Next:` and `Blocked:` facts and the work linked to it with `part_of`. The Refresh button runs an agent job (`CAIRN_JOB_CMD`, see [Agent jobs](../README.md#agent-jobs)) that groups recent memories into focuses and checks their PRs, Linear issues and Slack threads read-only, then rewrites those facts. A run can use a lot of tokens (a large graph took about 1.7M), so it never runs on its own unless you set `CAIRN_FOCUS_EVERY` (e.g. `4h`); it then runs at most that often, and only when memory changed. All tracked tickets and PRs stay below, folded, in the order to do them. Data: `GET /api/focuses`, `GET /api/timeline[?project=]`.
-
-- **Browse:** drag, zoom, click a stone to read it, double-click to explore its neighbourhood. The type legend doubles as a filter.
-- **Pick a project:** when the graph has entities of type `project` (or `repo`, `repository`), a picker at the top of the sidebar narrows the map, *Recently changed* and *Worth checking* to one of them. The map then shows only the project and the entities directly linked to it, in either direction (`part_of`, `owns`, `touches`, …), and the relations among them; nothing further away, and search results outside the project aren't pulled in. An entity linked to several projects, like a person on two teams, appears in each. *Not in a project* shows what no project is linked to. The choice is remembered.
-- **My team (default view):** cairn finds you as a `person` entity matching `$CAIRN_ME`, else your git `user.name` or `user.email`. *My team* shows you, the teams you're linked to (type `team`, e.g. `member_of`), the projects you or your teams are linked to, and everything directly linked to those teams and projects. It is the first view until you pick another one.
-- **Pull requests:** tracked PRs, grouped by state (in review, open, draft, merged, closed), for the selected project or for everything.
-- **Search:** one box, running the same hybrid search agents use. Each result, and each fact that matched, is labelled with how it was found: by name or id, as exact text, by shared words (typos forgiven), or by similar meaning. Matches stay lit on the map.
-- **Read-only memory:** the UI can't edit the graph; only agents write, through the MCP tools. Its only writes start, cancel or dismiss agent jobs and focus refreshes.
-- **Watch it live:** changes agents make in other sessions appear within two seconds.
-
-It is a React app (Vite + TypeScript) in `web/`, built into `web/dist/` and embedded in the binary; it makes no network access beyond the local server. Styling is `web/src/app.css` plus Tailwind utilities (`web/src/tailwind.css`, no preflight; cairn's colours are Tailwind colours such as `bg-paper` and `text-slate`). Charts use TanStack Charts. After editing `web/src`, run `npm --prefix web ci && npm --prefix web run build` and commit `web/dist` with the change, so Rust builds need no Node. The server listens on 127.0.0.1 only and refuses requests addressed to any other host, which blocks DNS rebinding. Those job actions need a per-run token that only the page itself can read, so other websites can't trigger them. A strict Content-Security-Policy applies, and agent-written text is always rendered as text.
-
-From the plugins, the launcher works too: `<plugin dir>/scripts/cairn ui`.
-
 ## Session-start brief
 
 cairn never pushes context unless asked. The agent learns that memory exists from the server's short MCP instructions, and pulls with `recall`. `CAIRN_BRIEF` controls the `SessionStart` hook:
@@ -157,7 +134,7 @@ cairn keeps track of the pull requests agents work on, per project. A `PostToolU
 
 State comes from `gh pr view` when the GitHub CLI is installed and signed in, and is otherwise inferred from the action. The hook runs asynchronously, so it adds no latency to the agent's turn, and exits immediately for any other command. At session start, PRs still in flight are re-checked in a detached background process (at most every 10 minutes), which catches merges and closes made on GitHub.
 
-The `pr-tracking` skill tells agents what the hook can't infer (services the change affects, why it exists, decisions it implements) and how to answer "what's open on this project?": `recall` with `filter: {"type": "pull_request", "related_to": "project:shop"}`. In the UI, the sidebar lists tracked pull requests grouped by state, scoped to the selected project. From a terminal:
+The `pr-tracking` skill tells agents what the hook can't infer (services the change affects, why it exists, decisions it implements) and how to answer "what's open on this project?": `recall` with `filter: {"type": "pull_request", "related_to": "project:shop"}`. From a terminal:
 
 ```bash
 cairn pr list [--all]          # in flight, or everything, with states
@@ -167,7 +144,7 @@ cairn pr sync                  # re-check every open PR now
 
 ## Backups
 
-Graphs back themselves up. While an agent session or `cairn ui` is running, cairn checks every five minutes. Once an hour has passed since the last snapshot, it takes a new one, but only if memory actually changed. No daemon is needed: every write goes through a cairn process, so nothing can change while none is running.
+Graphs back themselves up. While an agent session is running, cairn checks every five minutes. Once an hour has passed since the last snapshot, it takes a new one, but only if memory actually changed. No daemon is needed: every write goes through a cairn process, so nothing can change while none is running.
 
 - **Consistent copies.** Snapshots use SQLite's `VACUUM INTO`, which is safe while agents are writing, includes the write-ahead log and compacts the file. Copying a live WAL database with `cp` is not safe.
 - **Exact change detection.** Triggers bump a write counter whenever an entity, alias, fact or relation changes, from whichever process. Recalls and background embedding don't count, so an idle hour costs nothing.
@@ -203,7 +180,7 @@ Under Codex, put these in `~/.config/cairn/env` (see [Settings under Codex](../R
 ## Development
 
 ```bash
-cargo test                                   # unit, store, search (incl. a synthetic Model2Vec model and a concurrency stress test), git, MCP over stdio, UI over HTTP
+cargo test                                   # unit, store, search (incl. a synthetic Model2Vec model and a concurrency stress test), git and MCP over stdio
 cargo run --release --example bench          # latency, 20k entities / 100k facts
 claude plugin validate .
 codex plugin marketplace add . && codex plugin add cairn@cairn   # local install into Codex
