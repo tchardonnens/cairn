@@ -3,6 +3,7 @@
 use cairn::backup::{self, Outcome, Settings};
 use cairn::store::{RecallOpts, Store};
 use serde_json::json;
+use std::io::Write as _;
 use std::path::Path;
 use std::process::Command;
 
@@ -218,15 +219,25 @@ fn a_running_server_backs_up_on_its_own() {
     let backups = tmp.path().join("bk");
     let mut child = Command::new(env!("CARGO_BIN_EXE_cairn"))
         .env("XDG_CONFIG_HOME", "/nonexistent-cairn-test-config")
-        .args(["ui", "--port", "0"])
+        .arg("serve")
         .env("CAIRN_DB", &db)
         .env("CAIRN_PROJECT_DIR", tmp.path())
         .env("CAIRN_EMBED", "off")
         .env("CAIRN_BACKUP_DIR", &backups)
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
+    // The server opens the graph (and starts backing it up) on the first tool call.
+    let mut stdin = child.stdin.take().unwrap();
+    for msg in [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "recall", "arguments": {"query": "auth"}}}),
+    ] {
+        writeln!(stdin, "{msg}").unwrap();
+    }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let found = loop {
         let n = std::fs::read_dir(&backups)
@@ -241,6 +252,7 @@ fn a_running_server_backs_up_on_its_own() {
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     };
+    drop(stdin);
     let _ = child.kill();
     let _ = child.wait();
     assert_eq!(found, 1, "first check on start saves a snapshot");

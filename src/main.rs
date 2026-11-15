@@ -2,23 +2,17 @@ use cairn::brief::{DEFAULT_BUDGET_TOKENS, brief};
 use cairn::embed::{self, EmbedHandle};
 use cairn::search::{Filter, Mode, OneOrMany};
 use cairn::store::RecallOpts;
-use cairn::{db, git, hooks, hosted, mcp};
+use cairn::{db, git, hooks, mcp};
 use std::process::ExitCode;
 
 const USAGE: &str = "cairn: knowledge graph memory for AI agents
 
 USAGE:
   cairn serve                   Run the MCP server on stdio
-  cairn serve --http ADDR       Hosted MCP over HTTP (e.g. 0.0.0.0:8080), one graph per tenant:
-                                tokens from CAIRN_TOKENS_FILE (lines of tenant:token), data in
-                                CAIRN_DATA/tenants/<tenant>/graph.db. Put TLS in front of it.
   cairn brief [--budget N]      Print the session brief (N tokens, default 2000)
   cairn recall [query] [--mode hybrid|exact|keyword|semantic] [--type T] [--namespace NS]
                [--source PATH] [--related-to ID] [--since 7d] [--case-sensitive] [--depth N] [--budget N]
   cairn reindex                 Embed everything not yet embedded (downloads the model if needed)
-  cairn ui [--port N] [--open] [--no-jobs]
-                                Browse and edit the graph in a local web page (default port 7878);
-                                also runs queued agent jobs and keeps PR state fresh
   cairn next                    What needs attention: failing CI, conflicts, reviews, stalled work
   cairn run <KEY>               Queue an agent job on an item from `cairn next`
   cairn dismiss <KEY>           Hide an item from `cairn next` until its reason changes
@@ -59,29 +53,13 @@ ENV:
   CAIRN_JOB_CMD       Agent command for jobs; {cwd} is the directory, the prompt comes on stdin
                       (default: codex exec --skip-git-repo-check --cd {cwd} -)
   CAIRN_JOBS_MAX      Concurrent agent jobs (default 1)
-  CAIRN_REPOS         Folders holding repository clones, colon-separated (default ~/Dev:~/src:~/code)
-  CAIRN_FOCUS_EVERY   How often `cairn ui` refreshes focuses with an agent job (default off; e.g. 4h)";
+  CAIRN_REPOS         Folders holding repository clones, colon-separated (default ~/Dev:~/src:~/code)";
 
 fn flag(args: &[String], name: &str) -> Option<usize> {
     args.iter()
         .position(|a| a == name)
         .and_then(|i| args.get(i + 1))
         .and_then(|v| v.parse().ok())
-}
-
-fn open_browser(url: &str) {
-    let cmd = if cfg!(target_os = "macos") {
-        "open"
-    } else if cfg!(windows) {
-        "explorer"
-    } else {
-        "xdg-open"
-    };
-    let _ = std::process::Command::new(cmd)
-        .arg(url)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
 }
 
 fn sflag(args: &[String], name: &str) -> Option<String> {
@@ -98,7 +76,7 @@ fn positional(args: &[String]) -> Vec<&str> {
         if skip {
             skip = false;
         } else if a.starts_with("--") {
-            skip = !matches!(a.as_str(), "--case-sensitive" | "--open");
+            skip = a != "--case-sensitive";
         } else {
             out.push(a.as_str());
         }
@@ -111,38 +89,6 @@ fn run() -> db::Result<ExitCode> {
     let cmd = args.first().map(String::as_str).unwrap_or("help");
     let rest = &args[args.len().min(1)..];
     match cmd {
-        "serve" if sflag(rest, "--http").is_some() => {
-            let addr = sflag(rest, "--http").expect("checked");
-            let oauth = cairn::oauth::Oauth::from_env()?;
-            // The tokens file is optional once OAuth is on: either lock is enough.
-            let tokens_file = std::env::var_os("CAIRN_TOKENS_FILE")
-                .filter(|f| oauth.is_none() || std::path::Path::new(f).exists());
-            let tokens = match &tokens_file {
-                Some(f) => std::fs::read_to_string(f)
-                    .map_err(|e| e.to_string())
-                    .and_then(|t| hosted::parse_tokens(&t))
-                    .map_err(|e| format!("{}: {e}", std::path::Path::new(f).display()))?,
-                None if oauth.is_some() => Vec::new(),
-                None => {
-                    eprintln!("cairn serve --http needs CAIRN_TOKENS_FILE or CAIRN_OAUTH_ISSUER");
-                    return Ok(ExitCode::from(2));
-                }
-            };
-            if oauth.is_some() {
-                cairn::log(format_args!("oauth on, {} static tokens", tokens.len()));
-            }
-            let data = std::env::var_os("CAIRN_DATA")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(db::data_dir);
-            let listener = std::net::TcpListener::bind(&addr)?;
-            hosted::serve(
-                listener,
-                data,
-                hosted::Auth { tokens, oauth },
-                EmbedHandle::load_in_background(),
-                |url| cairn::log(format_args!("hosted MCP on {url}")),
-            )?;
-        }
         "serve" => {
             // The model loads in the background right away; searches skip the semantic
             // channel until it's ready. The store opens on the first tool call, once the
@@ -222,35 +168,6 @@ fn run() -> db::Result<ExitCode> {
                 s.nodes, s.observations, s.edges, s.stale
             );
         }
-        "ui" => {
-            let store = hooks::open_store(None)?;
-            let db_path = db::resolve_db_path(None);
-            let handle = EmbedHandle::load_in_background();
-            cairn::backup::spawn_automatic(db_path.clone(), store.root.clone());
-            if !rest.iter().any(|a| a == "--no-jobs") {
-                cairn::jobs::spawn_runner(db_path.clone(), store.root.clone());
-            }
-            let notify = embed::spawn_worker(db_path.clone(), store.root.clone(), handle.clone());
-            let store = store.with_embedder(handle).with_notify(notify);
-            let listener = cairn::ui::bind(flag(rest, "--port").map(|p| p as u16).unwrap_or(7878))?;
-            let open = rest.iter().any(|a| a == "--open");
-            let project = store.root.display().to_string();
-            cairn::ui::run(store, listener, db_path.clone(), |url| {
-                // Status output must never take the server down: if stdout is a closed
-                // pipe (`cairn ui | head -1`, a terminal gone away), ignore the error
-                // rather than panicking like println! would.
-                use std::io::Write as _;
-                let mut out = std::io::stdout().lock();
-                let _ = writeln!(out, "cairn ui: {url}");
-                let _ = writeln!(out, "  project {project}");
-                let _ = writeln!(out, "  graph   {}", db_path.display());
-                let _ = writeln!(out, "Press Ctrl+C to stop.");
-                let _ = out.flush();
-                if open {
-                    open_browser(url);
-                }
-            })?;
-        }
         "refresh" => {
             let store = hooks::open_store(None)?;
             println!(
@@ -317,9 +234,7 @@ fn run() -> db::Result<ExitCode> {
                     return Ok(ExitCode::FAILURE);
                 };
                 let id = cairn::jobs::enqueue(&store, &item)?;
-                println!(
-                    "Job #{id} queued. `cairn ui` runs it, or run it now with `cairn jobs work`."
-                );
+                println!("Job #{id} queued. Run it with `cairn jobs work`.");
             }
         }
         "jobs" => return jobs_command(rest),
@@ -463,7 +378,7 @@ fn backup_command(rest: &[String]) -> db::Result<ExitCode> {
                 "the graph as it was before is saved as {}",
                 before.display()
             );
-            println!("restart running agent sessions (and cairn ui) so they reload it");
+            println!("restart running agent sessions so they reload it");
         }
         Some(other) => {
             eprintln!("unknown `cairn backup {other}`: use list or restore");

@@ -1,7 +1,7 @@
-//! Agent jobs: run an attention item's prompt through a coding agent, in the background.
+//! Agent jobs: run an attention item's prompt through a coding agent.
 //!
-//! A job is a row in `jobs` (SQLite), so the queue survives restarts. The runner is a
-//! thread in `cairn ui` (or `cairn jobs work` in the foreground). It starts queued jobs
+//! A job is a row in `jobs` (SQLite), so the queue survives restarts. `cairn jobs work`
+//! runs the queue in the foreground. It starts queued jobs
 //! with `$CAIRN_JOB_CMD`, keeps their output in a log file, and when one ends, records a
 //! dated fact on the entity, so the graph remembers what was tried.
 //!
@@ -317,7 +317,7 @@ impl Runner {
             params![id, state, code, outcome, now()],
         )?;
         if job.entity.is_empty() {
-            return Ok(()); // focus refreshes write their own facts
+            return Ok(());
         }
         // A dated note on the entity, so the next look at it knows this was tried.
         let day = crate::backup::day_string(now());
@@ -345,251 +345,6 @@ impl Runner {
     }
 }
 
-// ---------------------------------------------------------------- focuses
-
-/// Key of the agent job that keeps focuses current.
-pub const FOCUS_KEY: &str = "focus_refresh";
-
-/// What the focus job does: group recent memories into focuses and check each one's
-/// real state in GitHub, Linear and Slack, read-only, writing only to cairn.
-const FOCUS_PROMPT: &str =
-    "You keep cairn's *focuses* current. A focus is an entity of type `focus` \
-(id `focus:<slug>`, a short human name): one thread of work the user is driving right now, \
-like \"OpenBao eager memory use\" or \"Credentials backfill worker\". The user's board shows only \
-each focus's facts starting with `Status:`, `Next:` and `Blocked:`, plus the work linked to it \
-with `part_of`. The goal is the bare essential: where each thread stands, what to do next, \
-what holds it.
-
-1. `recall` with filter {\"type\": \"focus\"} (budget 4000), then with filter {\"since\": \"3d\"} \
-   to see what was remembered lately.
-2. Group recent work (tasks, PRs, issues, findings) into focuses. Reuse an existing focus when \
-   the work belongs to it. Create a focus only for a distinct thread with at least two recent \
-   memories; never one for a whole project. Link each task, PR or issue with \
-   `part_of` -> the focus. When a finding sits on a project entity, add a short copy on the focus.
-3. For each focus that isn't done, check where it really stands: `gh pr view` for its PRs \
-   (state, review, checks), Linear for its issues and the owning team's related tickets, and \
-   Slack (search the last 3 days for its key terms; read threads the user started for replies). \
-   Note who else is working on it, and blockers owned by other teams.
-4. On each focus keep exactly one `Status:` fact, one `Next:` fact and one \
-   `Blocked: <what> (<person>)` fact per open blocker. The board is read at a glance, so keep \
-   them short and plain, no dates or ids: Status at most 12 words (\"waiting on review, backfill \
-   by Tue\"), Next at most 10 words, a verb first (\"ask Maya to approve the PR\"), Blocked at \
-   most 8 words plus one person's name (\"prod service identity (Quentin Verlhac)\"). Details and \
-   PR numbers go on the member entities. Change them with `supersede` by fact id; never leave two `Status:` or two \
-   `Next:` facts. Delete a resolved blocker by superseding it without new text.
-5. When all of a focus's work is merged or done, supersede its status with \
-   `Status: done, <outcome in a few words>`.
-
-Rules: outside cairn you are read-only. Never post, comment, react, approve, merge, close or \
-edit anything in GitHub, Linear or Slack. If a source isn't available, say so and continue \
-with the others. End with one line per focus: name, status.";
-
-/// How often the UI refreshes focuses on its own: `CAIRN_FOCUS_EVERY` (default off; e.g. `4h`).
-/// Off by default because each run is an agent job that can use a lot of tokens.
-fn focus_every() -> Option<i64> {
-    match std::env::var("CAIRN_FOCUS_EVERY")
-        .ok()
-        .as_deref()
-        .map(str::trim)
-    {
-        Some("off" | "0" | "false" | "no") => None,
-        Some(v) if !v.is_empty() => crate::backup::parse_interval(v).filter(|s| *s > 0),
-        _ => None,
-    }
-}
-
-/// Queue the focus job now. Errors when one is already queued or running.
-pub fn queue_focus_refresh(store: &Store) -> Result<i64> {
-    enqueue(
-        store,
-        &Item {
-            key: FOCUS_KEY.into(),
-            kind: FOCUS_KEY,
-            label: "Refresh focuses",
-            severity: 2,
-            entity: String::new(),
-            name: "Focuses".into(),
-            reason: "scheduled".into(),
-            url: None,
-            prompt: FOCUS_PROMPT.into(),
-            runnable: true,
-        },
-    )
-}
-
-/// The latest focus job, if any.
-pub fn last_focus_job(store: &Store) -> Result<Option<Job>> {
-    Ok(store
-        .conn
-        .query_row(
-            &format!("SELECT {COLS} FROM jobs WHERE key = ?1 ORDER BY id DESC LIMIT 1"),
-            [FOCUS_KEY],
-            job_from_row,
-        )
-        .optional()?)
-}
-
-/// Queue the focus job when the last one is older than the interval and memory changed since.
-fn queue_focus_refresh_if_due(store: &Store) -> Result<()> {
-    let Some(every) = focus_every() else {
-        return Ok(());
-    };
-    let last = last_focus_job(store)?;
-    if let Some(j) = &last {
-        if matches!(j.state.as_str(), "queued" | "running") || now() - j.created_at < every {
-            return Ok(());
-        }
-        let changed: i64 = store.conn.query_row(
-            "SELECT count(*) FROM observations WHERE created_at > ?1",
-            [j.created_at],
-            |r| r.get(0),
-        )?;
-        if changed == 0 {
-            return Ok(()); // nothing new to fold in; a manual refresh still works
-        }
-    }
-    queue_focus_refresh(store)?;
-    Ok(())
-}
-
-/// Live progress of a job, read from the agent's own session log: Codex prints
-/// `session id: <uuid>` at the top of the job log, and its rollout file
-/// (`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*-<uuid>.jsonl`) records every step.
-pub fn progress(job: &Job) -> serde_json::Value {
-    let session = job.log_path.as_deref().and_then(|p| {
-        let log = std::fs::read_to_string(p).ok()?;
-        let sid = log
-            .lines()
-            .take(40)
-            .find_map(|l| l.strip_prefix("session id: "))?
-            .trim()
-            .to_string();
-        let root = crate::usage::home("CODEX_HOME", ".codex")?.join("sessions");
-        let start = job.started_at.unwrap_or(job.created_at);
-        // Day folders are local dates; a day either side covers any time zone.
-        (-1..=1).find_map(|d| {
-            let day = crate::backup::day_string(start + d * 86400).replace('-', "/");
-            std::fs::read_dir(root.join(day))
-                .ok()?
-                .flatten()
-                .map(|e| e.path())
-                .find(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.ends_with(&format!("{sid}.jsonl")))
-                })
-        })
-    });
-    let mut v = session
-        .as_deref()
-        .map(session_progress)
-        .unwrap_or_else(|| serde_json::json!({}));
-    let end = job.finished_at.unwrap_or_else(now);
-    v["elapsed"] = (end - job.started_at.unwrap_or(end)).into();
-    // Phase: 0 queued, 1 started, 2 prompt sent, 3 reading memory, 4 checking sources, 5 writing, 6 finished.
-    let flag = |k: &str| v[k].as_bool().unwrap_or(false);
-    let phase = match job.state.as_str() {
-        "queued" => 0,
-        "running" if flag("wrote") => 5,
-        "running" if flag("external") => 4,
-        "running" if flag("recalled") => 3,
-        "running" if flag("prompt_sent") => 2,
-        "running" => 1,
-        _ => 6,
-    };
-    v["phase"] = phase.into();
-    v["job"] = serde_json::json!(job);
-    v
-}
-
-/// Tokens, tool calls and recent activity from a Codex rollout file.
-fn session_progress(path: &Path) -> serde_json::Value {
-    use serde_json::{Value, json};
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    let (mut prompt_sent, mut done, mut recalled, mut external, mut wrote) =
-        (false, false, false, false, false);
-    let (mut tokens, mut context, mut window, mut calls) = (0u64, 0u64, 0u64, 0u64);
-    let mut activity: Vec<Value> = Vec::new();
-    for e in text
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-    {
-        let p = &e["payload"];
-        let at = &e["timestamp"];
-        match p["type"].as_str().unwrap_or("") {
-            "task_started" => prompt_sent = true,
-            "task_complete" => done = true,
-            "token_count" => {
-                let i = &p["info"];
-                tokens = i["total_token_usage"]["total_tokens"]
-                    .as_u64()
-                    .unwrap_or(tokens);
-                context = i["last_token_usage"]["input_tokens"]
-                    .as_u64()
-                    .unwrap_or(context);
-                window = i["model_context_window"].as_u64().unwrap_or(window);
-            }
-            "function_call" => {
-                calls += 1;
-                let name = p["name"].as_str().unwrap_or("tool");
-                let ns = p["namespace"].as_str().unwrap_or("");
-                let server = ns.strip_prefix("mcp__").or_else(|| {
-                    name.strip_prefix("mcp__")
-                        .and_then(|r| r.split_once("__").map(|x| x.0))
-                });
-                let tool = name.rsplit("__").next().unwrap_or(name);
-                let args: Value = serde_json::from_str(p["arguments"].as_str().unwrap_or("{}"))
-                    .unwrap_or_default();
-                let (kind, label) = match server {
-                    Some(s) if s == "cairn" || s.ends_with("_cairn") => {
-                        if tool == "recall" {
-                            recalled = true
-                        } else if matches!(tool, "remember" | "supersede" | "forget" | "confirm") {
-                            wrote = true
-                        }
-                        ("memory", format!("cairn {tool}"))
-                    }
-                    Some(s) => {
-                        external = true;
-                        (
-                            "tool",
-                            format!(
-                                "{} {tool}",
-                                s.trim_start_matches("mistral_")
-                                    .split('_')
-                                    .next()
-                                    .unwrap_or(s)
-                            ),
-                        )
-                    }
-                    None => {
-                        external = true;
-                        let cmd = args["cmd"].as_str().unwrap_or(tool);
-                        (
-                            "shell",
-                            cmd.lines().next().unwrap_or("").chars().take(90).collect(),
-                        )
-                    }
-                };
-                activity.push(json!({"kind": kind, "text": label, "at": at}));
-            }
-            "reasoning" => {
-                for s in p["summary"].as_array().into_iter().flatten() {
-                    if let Some(t) = s["text"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
-                        activity.push(json!({"kind": "note", "text": t, "at": at}));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    let skip = activity.len().saturating_sub(12);
-    json!({"session": path.display().to_string(), "prompt_sent": prompt_sent, "done": done,
-        "recalled": recalled, "external": external, "wrote": wrote,
-        "tokens": tokens, "context": context, "context_window": window, "tool_calls": calls,
-        "activity": activity.split_off(skip)})
-}
-
 fn log_tail(path: &str) -> String {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     let t = text.trim_end();
@@ -603,43 +358,6 @@ fn log_tail(path: &str) -> String {
 
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-/// Background threads for `cairn ui`: the job runner (every few seconds), and the PR
-/// sync when it's due, in its own thread so slow `gh` calls never hold up jobs.
-pub fn spawn_runner(db_path: PathBuf, root: PathBuf) {
-    let open = {
-        let (db_path, root) = (db_path.clone(), root.clone());
-        move || -> Result<Store> { Ok(Store::new(crate::db::open(&db_path)?, root.clone())) }
-    };
-    let open2 = open.clone();
-    std::thread::spawn(move || {
-        let mut runner = match open().and_then(Runner::new) {
-            Ok(r) => r,
-            Err(e) => {
-                crate::log(format_args!("jobs: runner not started: {e}"));
-                return;
-            }
-        };
-        loop {
-            if let Err(e) = runner.tick() {
-                crate::log(format_args!("jobs: {e}"));
-            }
-            std::thread::sleep(TICK);
-        }
-    });
-    std::thread::spawn(move || {
-        let Ok(mut store) = open2() else { return };
-        loop {
-            if crate::pr::sync_due(&store) {
-                let _ = crate::pr::sync(&mut store, &root);
-            }
-            if let Err(e) = queue_focus_refresh_if_due(&store) {
-                crate::log(format_args!("focuses: {e}"));
-            }
-            std::thread::sleep(Duration::from_secs(60));
-        }
-    });
 }
 
 #[cfg(test)]
@@ -659,39 +377,6 @@ mod tests {
             prompt: "say hi".into(),
             runnable: true,
         }
-    }
-
-    #[test]
-    fn reads_progress_from_a_codex_session() {
-        let tmp = tempfile::tempdir().unwrap();
-        let f = tmp.path().join("rollout-x-sid.jsonl");
-        std::fs::write(&f, [
-            r#"{"timestamp":"t0","payload":{"type":"task_started"}}"#,
-            r#"{"timestamp":"t1","payload":{"type":"function_call","name":"recall","namespace":"mcp__cairn","arguments":"{}"}}"#,
-            r#"{"timestamp":"t2","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"Checking PRs"}]}}"#,
-            r#"{"timestamp":"t3","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"gh pr view 1\"}"}}"#,
-            r#"{"timestamp":"t4","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":42},"last_token_usage":{"input_tokens":30},"model_context_window":100}}}"#,
-        ].join("\n")).unwrap();
-        let v = session_progress(&f);
-        assert_eq!(v["tokens"], 42);
-        assert_eq!(v["context"], 30);
-        assert_eq!(v["tool_calls"], 2);
-        assert_eq!(
-            (
-                v["prompt_sent"].as_bool(),
-                v["recalled"].as_bool(),
-                v["external"].as_bool(),
-                v["wrote"].as_bool()
-            ),
-            (Some(true), Some(true), Some(true), Some(false))
-        );
-        let texts: Vec<&str> = v["activity"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|a| a["text"].as_str().unwrap())
-            .collect();
-        assert_eq!(texts, ["cairn recall", "Checking PRs", "gh pr view 1"]);
     }
 
     #[test]

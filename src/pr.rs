@@ -21,7 +21,7 @@ pub const PR_TYPE: &str = "pull_request";
 const STATE_PREFIX: &str = "State: ";
 /// CI, mergeability and last activity live in one fact too, superseded on change.
 pub const CHECKS_PREFIX: &str = "Checks: ";
-/// Entity types that stand for a project (the UI's project picker uses the same list).
+/// Entity types that stand for a project.
 pub const PROJECT_TYPES: &[&str] = &["project", "repo", "repository"];
 /// At most this many `touches` links per PR, so a sweeping refactor doesn't wire the
 /// PR to half the graph.
