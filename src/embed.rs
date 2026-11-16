@@ -19,6 +19,7 @@ use crate::bert::Bert;
 use crate::db::{Result, meta_get, meta_set};
 use crate::vector::quantize;
 use rusqlite::{Connection, params};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -239,6 +240,52 @@ fn load_local(repo_or_path: &str) -> Result<Arc<dyn Embedder>> {
     }
 }
 
+/// Remembers the vectors of recent queries, so an agent repeating a search doesn't
+/// pay for the model again. Every embedder in an [`EmbedHandle`] is wrapped in one.
+struct QueryCache {
+    inner: Arc<dyn Embedder>,
+    /// Least recently used first.
+    recent: Mutex<VecDeque<(String, Vec<f32>)>>,
+}
+
+impl QueryCache {
+    const CAPACITY: usize = 256;
+
+    fn new(inner: Arc<dyn Embedder>) -> Self {
+        Self {
+            inner,
+            recent: Mutex::default(),
+        }
+    }
+}
+
+impl Embedder for QueryCache {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+    fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.inner.embed(texts)
+    }
+    fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
+        {
+            let mut recent = self.recent.lock().unwrap();
+            if let Some(i) = recent.iter().position(|(q, _)| q == query) {
+                let hit = recent.remove(i).expect("in range");
+                let v = hit.1.clone();
+                recent.push_back(hit);
+                return Ok(v);
+            }
+        }
+        let v = self.inner.embed_query(query)?;
+        let mut recent = self.recent.lock().unwrap();
+        recent.push_back((query.to_string(), v.clone()));
+        if recent.len() > Self::CAPACITY {
+            recent.pop_front();
+        }
+        Ok(v)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum EmbedState {
     Loading,
@@ -269,7 +316,7 @@ impl EmbedHandle {
             slot: Arc::new(OnceLock::new()),
             error: Arc::default(),
         };
-        let _ = h.slot.set(Some(e));
+        let _ = h.slot.set(Some(Arc::new(QueryCache::new(e))));
         h
     }
 
@@ -289,7 +336,9 @@ impl EmbedHandle {
                     None
                 }
             };
-            let _ = h2.slot.set(loaded);
+            let _ = h2
+                .slot
+                .set(loaded.map(|e| Arc::new(QueryCache::new(e)) as Arc<dyn Embedder>));
         });
         h
     }

@@ -134,6 +134,17 @@ fn main() {
             .collect(),
     );
 
+    report(
+        "repeat recall",
+        (0..100)
+            .map(|_| {
+                let t = Instant::now();
+                s.recall(&q(1), RecallOpts::default()).unwrap();
+                t.elapsed()
+            })
+            .collect(),
+    );
+
     let texts: Vec<String> = (0..256)
         .map(|i| {
             format!(
