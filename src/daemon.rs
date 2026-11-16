@@ -121,19 +121,34 @@ pub fn run() -> std::io::Result<()> {
     });
     let clients = Arc::new(AtomicUsize::new(0));
     let last_seen = Arc::new(Mutex::new(Instant::now()));
+    let status = sock.with_extension("json");
     {
-        let (clients, last_seen, sock) = (clients.clone(), last_seen.clone(), sock.clone());
+        let (clients, last_seen, sock, shared) = (
+            clients.clone(),
+            last_seen.clone(),
+            sock.clone(),
+            shared.clone(),
+        );
+        let status = status.clone();
         std::thread::spawn(move || {
             loop {
-                std::thread::sleep(Duration::from_secs(30));
+                let n = clients.load(Ordering::SeqCst);
                 let idle = last_seen.lock().unwrap().elapsed();
                 // A removed socket (data dir wiped, test tempdir dropped) also ends us.
-                if !sock.exists() || (clients.load(Ordering::SeqCst) == 0 && idle > IDLE) {
+                if !sock.exists() || (n == 0 && idle > IDLE) {
                     let _ = std::fs::remove_file(&sock);
+                    let _ = std::fs::remove_file(&status);
                     std::process::exit(0);
                 }
+                let graphs: Vec<PathBuf> = shared.workers.lock().unwrap().keys().cloned().collect();
+                let _ = std::fs::write(&status, status_json(n, &graphs).to_string());
+                std::thread::sleep(Duration::from_secs(5));
             }
         });
+    }
+    #[cfg(target_os = "macos")]
+    if std::env::var("CAIRN_MENUBAR").as_deref() != Ok("0") {
+        std::thread::spawn(move || menubar(&status));
     }
     for conn in listener.incoming() {
         let Ok(conn) = conn else { continue };
@@ -182,4 +197,69 @@ fn client(conn: UnixStream, shared: &Arc<Shared>) -> std::io::Result<()> {
     };
     let server = Server::new(Box::new(open)).explicit(hello["explicit"].as_bool().unwrap_or(false));
     serve_io(server, input, conn)
+}
+
+/// What the menu bar shows: sessions, and per graph its size and growth today.
+pub fn status_json(sessions: usize, graphs: &[PathBuf]) -> Value {
+    let graphs: Vec<Value> = graphs
+        .iter()
+        .map(|p| {
+            let bytes: u64 = ["", "-wal"]
+                .iter()
+                .filter_map(|ext| std::fs::metadata(format!("{}{ext}", p.display())).ok())
+                .map(|m| m.len())
+                .sum();
+            // Counts since local midnight; a read-only connection never blocks writers.
+            let counts = rusqlite::Connection::open_with_flags(
+                p,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .and_then(|c| {
+                c.query_row(
+                    "SELECT count(*), coalesce(sum(created_at >= CAST(strftime('%s','now','localtime','start of day','utc') AS INTEGER)), 0)
+                     FROM observations WHERE valid_to IS NULL",
+                    [],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                )
+            })
+            .unwrap_or((0, 0));
+            // `<project>/.cairn/graph.db` is named after the project.
+            let name = match p.parent() {
+                Some(d) if d.file_name().is_some_and(|n| n == ".cairn") => d.parent().and_then(|d| d.file_name()),
+                _ => p.file_stem(),
+            };
+            json!({
+                "name": name.map(|n| n.to_string_lossy()),
+                "path": p,
+                "bytes": bytes,
+                "facts": counts.0,
+                "facts_today": counts.1,
+            })
+        })
+        .collect();
+    json!({"pid": std::process::id(), "sessions": sessions, "graphs": graphs})
+}
+
+/// Show the menu bar icon, compiling it with the system `swiftc` on first use.
+#[cfg(target_os = "macos")]
+fn menubar(status: &Path) {
+    let dir = crate::db::data_dir();
+    let bin = dir.join(format!("cairn-bar-{}", env!("CARGO_PKG_VERSION")));
+    if !bin.exists() {
+        let src = dir.join("CairnBar.swift");
+        let built = std::fs::write(&src, include_str!("../macos/CairnBar.swift")).is_ok()
+            && std::process::Command::new("swiftc")
+                .args(["-O", "-o"])
+                .arg(&bin)
+                .arg(&src)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+        if !built {
+            crate::log(format_args!("menu bar icon unavailable: swiftc failed"));
+            return;
+        }
+    }
+    let _ = std::process::Command::new(bin).arg(status).spawn();
 }

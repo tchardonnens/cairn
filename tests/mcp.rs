@@ -444,6 +444,7 @@ fn sessions_share_one_daemon() {
         cmd.env("XDG_CONFIG_HOME", "/nonexistent-cairn-test-config")
             .env("XDG_DATA_HOME", tmp.path())
             .env_remove("CAIRN_DAEMON")
+            .env("CAIRN_MENUBAR", "0")
             .env("CAIRN_DB", tmp.path().join("g.db"));
         Client::spawn(cmd)
     };
@@ -461,4 +462,20 @@ fn sessions_share_one_daemon() {
         .filter(|e| e.file_name().to_string_lossy().ends_with(".sock"))
         .collect();
     assert_eq!(socks.len(), 1, "both sessions use one daemon");
+    // The status file the menu bar reads: two sessions, one graph, one fact added today.
+    let status = socks[0].path().with_extension("json");
+    let mut st = Value::Null;
+    for _ in 0..80 {
+        st = std::fs::read_to_string(&status)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(Value::Null);
+        if st["graphs"][0]["facts_today"] == 1 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(st["sessions"], 2, "{st}");
+    assert_eq!(st["graphs"][0]["name"], "g", "{st}");
+    assert!(st["graphs"][0]["bytes"].as_u64().unwrap() > 0, "{st}");
 }
