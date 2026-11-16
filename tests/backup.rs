@@ -294,3 +294,13 @@ fn export_zip_holds_a_restorable_db_and_jsonl() {
     );
     assert_eq!(copy.stats().unwrap().observations, 1);
 }
+
+#[test]
+fn one_graph_keeps_one_folder_wherever_it_is_opened_from() {
+    let set = settings(Path::new("/b"), 3600, None);
+    let db = Path::new("/work/shop/.cairn/graph.db");
+    let a = backup::folder(&set, db, Path::new("/work/shop"));
+    assert_eq!(a, backup::folder(&set, db, Path::new("/home/me")));
+    let name = a.file_name().unwrap().to_string_lossy();
+    assert!(name.starts_with("shop-"), "{name}");
+}

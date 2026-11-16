@@ -148,7 +148,7 @@ Graphs back themselves up. While an agent session is running, cairn checks every
 
 - **Consistent copies.** Snapshots use SQLite's `VACUUM INTO`, which is safe while agents are writing, includes the write-ahead log and compacts the file. Copying a live WAL database with `cp` is not safe.
 - **Exact change detection.** Triggers bump a write counter whenever an entity, alias, fact or relation changes, from whichever process. Recalls and background embedding don't count, so an idle hour costs nothing.
-- **Retention.** The newest 24 snapshots are kept, plus the newest of each of the last 7 days and of each of the last 4 weeks. They live in `~/.local/share/cairn/backups/<project>-<id>/`, as plain SQLite files you can open directly.
+- **Retention.** The newest 24 snapshots are kept, plus the newest of each of the last 7 days and of each of the last 4 weeks. They live in `~/.local/share/cairn/backups/<project>-<id>/`, named after the graph file (not where it was opened from), as plain SQLite files you can open directly.
 - **Restore.** `cairn backup restore latest` (or a file) copies a snapshot into the live graph in place, after saving the current state as one more snapshot, so a restore can be undone. Restart running sessions afterwards so they reload it.
 
 For history you can read, diff and push off the machine, point `CAIRN_BACKUP_GIT` at a folder. Each backup then writes the graph as JSON lines (`<project>-<id>.jsonl`: entities, facts and relations by id, superseded rows included, embeddings and access counts left out) and commits it when it changed. The repository is created if needed, and pushed when it has a remote, for example a private GitHub repository. `git log -p` then shows exactly what agents learned, and when.

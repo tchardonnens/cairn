@@ -89,17 +89,27 @@ impl Settings {
     }
 }
 
-/// Where one graph's snapshots go: `<dir>/<project>-<8 hex of the db path>`, so two
+/// Where one graph's snapshots go: `<dir>/<name>-<8 hex of the db path>`, so two
 /// projects with the same folder name never share a folder.
-pub fn folder(settings: &Settings, db_path: &Path, root: &Path) -> PathBuf {
-    settings.dir.join(slug(db_path, root))
+pub fn folder(settings: &Settings, db_path: &Path, _root: &Path) -> PathBuf {
+    settings.dir.join(slug(db_path))
 }
 
-fn slug(db_path: &Path, root: &Path) -> String {
+/// Named from the graph's own path, never from where the process runs: one graph opened
+/// from different directories must keep a single folder, pruned once.
+fn slug(db_path: &Path) -> String {
     let name = if db_path == crate::db::global_db() {
         "global".to_string()
     } else {
-        root.file_name()
+        // `<project>/.cairn/graph.db` -> `<project>`; any other file -> its stem.
+        let dir = db_path.parent();
+        let named = match dir {
+            Some(d) if d.file_name().is_some_and(|n| n == ".cairn") => {
+                d.parent().and_then(Path::file_name)
+            }
+            _ => db_path.file_stem(),
+        };
+        named
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "graph".into())
     };
@@ -179,7 +189,7 @@ pub fn run(
     meta_set(conn, "backup_seq", &seq.to_string())?;
     prune(&dir)?;
     if let Some(repo) = &s.git
-        && let Err(e) = commit_export(conn, repo, &slug(db_path, root))
+        && let Err(e) = commit_export(conn, repo, &slug(db_path))
     {
         crate::log(format_args!(
             "backup history in {} failed: {e}",
