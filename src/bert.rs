@@ -42,9 +42,92 @@ impl Linear {
     }
 }
 
-/// `out = a·b`.
+/// `out = a·b`. On macOS this goes through Accelerate's sgemm, which is much faster
+/// than ndarray's portable kernel; elsewhere, and for layouts sgemm can't read, ndarray.
 fn matmul_into(a: ArrayView2<f32>, b: ArrayView2<f32>, mut out: ArrayViewMut2<f32>) {
+    #[cfg(target_os = "macos")]
+    if accelerate::sgemm(&a, &b, &mut out) {
+        return;
+    }
     general_mat_mul(1.0, &a, &b, 0.0, &mut out);
+}
+
+#[cfg(target_os = "macos")]
+mod accelerate {
+    use ndarray::{ArrayView2, ArrayViewMut2};
+
+    const ROW_MAJOR: i32 = 101;
+    const NO_TRANS: i32 = 111;
+    const TRANS: i32 = 112;
+
+    #[link(name = "Accelerate", kind = "framework")]
+    unsafe extern "C" {
+        fn cblas_sgemm(
+            order: i32,
+            trans_a: i32,
+            trans_b: i32,
+            m: i32,
+            n: i32,
+            k: i32,
+            alpha: f32,
+            a: *const f32,
+            lda: i32,
+            b: *const f32,
+            ldb: i32,
+            beta: f32,
+            c: *mut f32,
+            ldc: i32,
+        );
+    }
+
+    /// How sgemm reads a `rows × cols` view in row-major order: whether it is
+    /// transposed, and its leading dimension. `None` for any other layout.
+    fn layout(rows: usize, cols: usize, strides: &[isize]) -> Option<(i32, i32)> {
+        match *strides {
+            [s0, 1] if s0 >= cols.max(1) as isize => Some((NO_TRANS, i32::try_from(s0).ok()?)),
+            [1, s1] if s1 >= rows.max(1) as isize => Some((TRANS, i32::try_from(s1).ok()?)),
+            _ => None,
+        }
+    }
+
+    /// `out = a·b`, or `false` when a view's layout isn't one sgemm can read.
+    pub fn sgemm(a: &ArrayView2<f32>, b: &ArrayView2<f32>, out: &mut ArrayViewMut2<f32>) -> bool {
+        let ((m, k), (k_b, n)) = (a.dim(), b.dim());
+        assert!(k == k_b && out.dim() == (m, n), "matmul shapes");
+        let (Some((ta, lda)), Some((tb, ldb)), Some((NO_TRANS, ldc))) = (
+            layout(m, k, a.strides()),
+            layout(k, n, b.strides()),
+            layout(m, n, out.strides()),
+        ) else {
+            return false;
+        };
+        let (Ok(m), Ok(n), Ok(k)) = (i32::try_from(m), i32::try_from(n), i32::try_from(k)) else {
+            return false;
+        };
+        if m == 0 || n == 0 || k == 0 {
+            return false;
+        }
+        // SAFETY: shapes agree, and each pointer with its leading dimension spans only its view.
+        unsafe {
+            cblas_sgemm(
+                ROW_MAJOR,
+                ta,
+                tb,
+                m,
+                n,
+                k,
+                1.0,
+                a.as_ptr(),
+                lda,
+                b.as_ptr(),
+                ldb,
+                0.0,
+                out.as_mut_ptr(),
+                ldc,
+            )
+        };
+        true
+    }
 }
 
 /// Most tokens run through one forward pass. A batch's texts share every matrix
