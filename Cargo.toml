@@ -1,6 +1,6 @@
 [package]
 name = "cairn"
-version = "0.6.2"
+version = "0.6.3"
 edition = "2024"
 description = "Low-latency knowledge graph memory for AI agents: a single-binary MCP server on SQLite"
 license = "MIT"

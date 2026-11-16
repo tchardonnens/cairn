@@ -80,7 +80,7 @@ Put settings in `~/.config/cairn/env`. This works with every host, including Cod
 | `CAIRN_JOB_CMD` | `codex exec --skip-git-repo-check --cd {cwd} -` | agent command for jobs |
 | `CAIRN_REPOS` | `~/Dev:~/src:~/code` | where your repository clones live |
 | `CAIRN_BACKUP_DIR`, `CAIRN_BACKUP_GIT` | | backup folder, and a git repository for a readable JSONL history |
-| `CAIRN_MENUBAR` | `1` | macOS: `0` hides the menu bar icon (sessions, graph size, facts added today) |
+| `CAIRN_MENUBAR` | `1` | macOS: `0` hides the menu bar icon (click it for sessions, graph size, facts added today) |
 | `CAIRN_DAEMON` | `1` | `0` runs each session's server in its own process instead of sharing one background daemon |
 
 ## Security notes

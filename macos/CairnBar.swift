@@ -10,8 +10,7 @@ final class Bar: NSObject {
 
     override init() {
         super.init()
-        item.button?.image = NSImage(systemSymbolName: "square.stack.3d.up", accessibilityDescription: "cairn")
-        item.button?.imagePosition = .imageLeading
+        item.button?.image = cairnIcon()
         refresh()
         Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in self.refresh() }
     }
@@ -22,7 +21,6 @@ final class Bar: NSObject {
               let pid = s["pid"] as? Int32, kill(pid, 0) == 0
         else { NSApp.terminate(nil); return }
         let sessions = s["sessions"] as? Int ?? 0
-        item.button?.title = " \(sessions)"
         let menu = NSMenu()
         menu.autoenablesItems = false
         menu.addItem(withTitle: "cairn: \(sessions) session\(sessions == 1 ? "" : "s")", action: nil, keyEquivalent: "")
@@ -40,6 +38,23 @@ final class Bar: NSObject {
         hide.target = NSApp
         item.menu = menu
     }
+}
+
+/// A cairn: three stacked stones, drawn as a template image so the menu bar tints it.
+func cairnIcon() -> NSImage {
+    let img = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
+        NSColor.black.setFill()
+        for r in [NSRect(x: 2, y: 1.5, width: 14, height: 5.5),   // base
+                  NSRect(x: 4, y: 7.5, width: 10, height: 4.5),   // middle
+                  NSRect(x: 6.5, y: 12.5, width: 5.5, height: 4)] // top
+        {
+            NSBezierPath(ovalIn: r).fill()
+        }
+        return true
+    }
+    img.isTemplate = true
+    img.accessibilityDescription = "cairn"
+    return img
 }
 
 let app = NSApplication.shared
