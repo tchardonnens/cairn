@@ -28,15 +28,18 @@ fn matches_reference_embeddings() {
         serde_json::from_str(include_str!("fixtures/bge_small_reference.json")).unwrap();
     let texts: Vec<String> = serde_json::from_value(fixture["texts"].clone()).unwrap();
     let want: Vec<Vec<f32>> = serde_json::from_value(fixture["embeddings"].clone()).unwrap();
-    for (text, want) in texts.iter().zip(&want) {
-        let got = bert
+    let batched = bert.embed(&texts).unwrap();
+    assert_eq!(batched.len(), texts.len());
+    for ((text, want), batched) in texts.iter().zip(&want).zip(&batched) {
+        let alone = bert
             .embed(std::slice::from_ref(text))
             .unwrap()
             .pop()
             .unwrap();
-        let c = cosine(&got, want);
-        eprintln!("cosine {c:.6}  {text}");
+        let (c, cb) = (cosine(&alone, want), cosine(batched, want));
+        eprintln!("cosine {c:.6} alone, {cb:.6} batched  {text}");
         assert!(c >= 0.9999, "cosine {c} for {text:?}");
+        assert!(cb >= 0.9999, "cosine {cb} in a batch for {text:?}");
     }
 }
 
