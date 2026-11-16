@@ -3,7 +3,7 @@
 //! Providers, chosen with `CAIRN_EMBED`:
 //! - `local` (default): Model2Vec static embeddings, in-process, well under a millisecond
 //!   per text. `CAIRN_EMBED_MODEL` is a Hugging Face repo or local folder
-//!   (default `minishlab/potion-retrieval-32M`); downloaded once to the HF cache.
+//!   (default `minishlab/potion-retrieval-32M`); downloaded once by [`crate::hub`].
 //! - `http`: any OpenAI-compatible `/v1/embeddings` endpoint (Mistral, OpenAI, Ollama…)
 //!   via `CAIRN_EMBED_URL`, `CAIRN_EMBED_MODEL`, `CAIRN_EMBED_API_KEY`. Adds a network
 //!   round trip to every query.
@@ -38,9 +38,9 @@ pub struct Model2Vec {
 impl Model2Vec {
     /// Load from a local folder or a Hugging Face repo id.
     pub fn load(repo_or_path: &str) -> Result<Self> {
-        let model =
-            model2vec_rs::model::StaticModel::from_pretrained(repo_or_path, None, Some(true), None)
-                .map_err(|e| format!("loading model2vec model `{repo_or_path}`: {e}"))?;
+        let dir = crate::hub::model_dir(repo_or_path)?;
+        let model = model2vec_rs::model::StaticModel::from_pretrained(&dir, None, Some(true), None)
+            .map_err(|e| format!("loading model2vec model `{repo_or_path}`: {e:#}"))?;
         Ok(Self {
             id: format!("model2vec:{repo_or_path}"),
             model,
