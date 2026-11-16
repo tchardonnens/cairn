@@ -273,8 +273,8 @@ impl Store {
         let Some(idx) = slot.as_ref().filter(|v| !v.is_empty()) else {
             return Ok(Err("warming up (nothing embedded yet)".into()));
         };
-        let q = match e.embed(&[query.to_string()]) {
-            Ok(mut v) => v.pop().unwrap_or_default(),
+        let q = match e.embed_query(query) {
+            Ok(v) => v,
             Err(err) => return Ok(Err(format!("unavailable: {err}"))),
         };
         let allow_fn = |r: i64| allowed.is_none_or(|a| a.maybe_admits(r));

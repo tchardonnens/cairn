@@ -26,6 +26,11 @@ pub trait Embedder: Send + Sync {
     /// Identity of the model; changing it re-embeds everything.
     fn id(&self) -> &str;
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
+    /// Embed a search query. Models trained with a query instruction add it here;
+    /// stored documents never get one.
+    fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
+        Ok(self.embed(&[query.to_string()])?.pop().unwrap_or_default())
+    }
 }
 
 // ---------------------------------------------------------------- model2vec
