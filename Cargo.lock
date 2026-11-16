@@ -78,12 +78,14 @@ name = "cairn"
 version = "0.6.5"
 dependencies = [
  "model2vec-rs",
+ "ndarray",
  "ring",
  "rusqlite",
  "safetensors",
  "serde",
  "serde_json",
  "tempfile",
+ "tokenizers",
  "ureq",
 ]
 

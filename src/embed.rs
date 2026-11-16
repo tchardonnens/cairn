@@ -2,7 +2,8 @@
 //!
 //! Providers, chosen with `CAIRN_EMBED`:
 //! - `local` (default): Model2Vec static embeddings, in-process, well under a millisecond
-//!   per text. `CAIRN_EMBED_MODEL` is a Hugging Face repo or local folder
+//!   per text; or a BERT encoder such as `BAAI/bge-small-en-v1.5` ([`crate::bert`]),
+//!   picked by the model's config.json. `CAIRN_EMBED_MODEL` is a Hugging Face repo or local folder
 //!   (default `minishlab/potion-retrieval-32M`); downloaded once by [`crate::hub`].
 //! - `http`: any OpenAI-compatible `/v1/embeddings` endpoint (Mistral, OpenAI, Ollama…)
 //!   via `CAIRN_EMBED_URL`, `CAIRN_EMBED_MODEL`, `CAIRN_EMBED_API_KEY`. Adds a network
@@ -14,6 +15,7 @@
 //! Loading never blocks a query: [`EmbedHandle`] loads in the background, and searches
 //! simply skip the semantic channel until it is ready.
 
+use crate::bert::Bert;
 use crate::db::{Result, meta_get, meta_set};
 use crate::vector::quantize;
 use rusqlite::{Connection, params};
@@ -209,15 +211,32 @@ pub fn from_env() -> Result<Option<Arc<dyn Embedder>>> {
                 .filter(|k| !k.is_empty());
             Some(Arc::new(Http::new(url, model, key)?))
         }
-        "local" => Some(Arc::new(Model2Vec::load(
-            model.as_deref().unwrap_or(DEFAULT_LOCAL_MODEL),
-        )?)),
+        "local" => Some(load_local(model.as_deref().unwrap_or(DEFAULT_LOCAL_MODEL))?),
         other => {
             return Err(
                 format!("unknown CAIRN_EMBED provider `{other}` (local, http, hash, off)").into(),
             );
         }
     })
+}
+
+type Loader = fn(&str) -> Result<Arc<dyn Embedder>>;
+
+/// Local architectures by the `model_type` in the model's config.json. Anything else
+/// is loaded as Model2Vec.
+const LOCAL_MODELS: &[(&str, Loader)] = &[("bert", |m| Ok(Arc::new(Bert::load(m)?)))];
+
+fn load_local(repo_or_path: &str) -> Result<Arc<dyn Embedder>> {
+    let dir = crate::hub::model_dir(repo_or_path)?;
+    let config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
+    match LOCAL_MODELS
+        .iter()
+        .find(|(t, _)| config["model_type"].as_str() == Some(t))
+    {
+        Some((_, load)) => load(repo_or_path),
+        None => Ok(Arc::new(Model2Vec::load(repo_or_path)?)),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
