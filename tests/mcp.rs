@@ -114,17 +114,7 @@ fn full_protocol_roundtrip() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(
-        names,
-        [
-            "recall",
-            "remember",
-            "supersede",
-            "confirm",
-            "next",
-            "forget"
-        ]
-    );
+    assert_eq!(names, ["recall", "remember", "supersede", "next", "forget"]);
 
     let (msg, err) = c.call("remember", json!({
         "entities": [{"id": "svc:auth", "name": "Auth service", "type": "service", "summary": "Session tokens"}],
@@ -136,7 +126,8 @@ fn full_protocol_roundtrip() {
 
     let (out, err) = c.call("recall", json!({"query": "jwt signing"}));
     assert!(
-        !err && out.contains("Tokens are JWTs signed with EdDSA (#1, src/auth.rs)"),
+        !err && out.contains("Tokens are JWTs signed with EdDSA (#1, ")
+            && out.contains(", src/auth.rs)"),
         "{out}"
     );
 
@@ -294,7 +285,7 @@ fn project_comes_from_client_roots() {
 
     let (out, err) = c.call(
         "remember",
-        json!({"observations": [{"entity": "x", "text": "stored in the project"}]}),
+        json!({"observations": [{"entity": "note:x", "text": "stored in the project"}]}),
     );
     assert!(!err, "{out}");
     assert!(
@@ -355,7 +346,7 @@ fn codex_launch_finds_project_from_host_process() {
     c.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     let (out, err) = c.call(
         "remember",
-        json!({"observations": [{"entity": "x", "text": "found via the host process"}]}),
+        json!({"observations": [{"entity": "note:x", "text": "found via the host process"}]}),
     );
     assert!(!err, "{out}");
     assert!(
@@ -378,7 +369,7 @@ fn never_stores_memory_inside_a_plugin_install() {
     c.request("initialize", json!({"protocolVersion": "2025-06-18"}));
     let (out, err) = c.call(
         "remember",
-        json!({"observations": [{"entity": "x", "text": "nowhere else to go"}]}),
+        json!({"observations": [{"entity": "note:x", "text": "nowhere else to go"}]}),
     );
     assert!(!err, "{out}");
     assert!(
@@ -417,7 +408,7 @@ fn survives_a_closed_stderr() {
     c.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"})); // opens the store, logs
     let (out, err) = c.call(
         "remember",
-        json!({"observations": [{"entity": "x", "text": "still here"}]}),
+        json!({"observations": [{"entity": "note:x", "text": "still here"}]}),
     );
     assert!(!err, "{out}");
     // Wait until the failing model load has been reported: by then it has written to the

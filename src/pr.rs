@@ -68,6 +68,64 @@ impl PrState {
     }
 }
 
+/// owner/repo become filesystem path segments (jobs.rs joins them), so no `.`, `..` or `-x`.
+fn safe_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.starts_with('-')
+        && seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
+/// The canonical id (`pr:owner/repo#12`) for a PR written in any shape agents use: a URL,
+/// `owner/repo#12`, `repo#12`, `pr:repo-12`, `pr:repo#12`, or `pr:12` when exactly one
+/// known PR has that number. `None` when it isn't PR-shaped or the owner is unknown.
+pub fn canonical_id(store: &Store, reference: &str) -> Result<Option<String>> {
+    if let Some(r) = PrRef::parse_url(reference) {
+        return Ok(Some(r.id()));
+    }
+    let r = reference.trim().to_lowercase();
+    let (body, prefixed) = match r.strip_prefix("pr:") {
+        Some(b) => (b, true),
+        None => (r.as_str(), false),
+    };
+    if prefixed && !body.is_empty() && body.chars().all(|c| c.is_ascii_digit()) {
+        let hits: Vec<String> = store
+            .conn
+            .prepare_cached(
+                "SELECT id FROM nodes WHERE id LIKE 'pr:%/%#' || ?1 AND type IN ('pull_request', 'pr')",
+            )?
+            .query_map([body], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        return Ok((hits.len() == 1).then(|| hits[0].clone()));
+    }
+    // Unprefixed, only `#` marks a PR: `repo-12` could be anything.
+    let split = if prefixed {
+        body.rsplit_once(['#', '-'])
+    } else {
+        body.rsplit_once('#')
+    };
+    let Some((path, n)) = split else {
+        return Ok(None);
+    };
+    let Ok(number) = n.parse::<u64>() else {
+        return Ok(None);
+    };
+    let (owner, repo) = match path.split_once('/') {
+        Some((o, r)) => (Some(o.to_string()), r),
+        None => (None, path),
+    };
+    let owner = match owner {
+        Some(o) => Some(o),
+        None => owner_of(store, repo)?,
+    };
+    Ok(owner
+        .filter(|o| safe_segment(o) && safe_segment(repo))
+        .map(|o| format!("pr:{o}/{repo}#{number}")))
+}
+
 /// One pull request on a forge.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrRef {
@@ -109,17 +167,7 @@ impl PrRef {
             .take_while(char::is_ascii_digit)
             .collect();
         let number = digits.parse().ok()?;
-        // owner/repo become filesystem path segments (jobs.rs joins them), so no `.`, `..` or `-x`.
-        let safe = |seg: &str| {
-            !seg.is_empty()
-                && seg != "."
-                && seg != ".."
-                && !seg.starts_with('-')
-                && seg
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
-        };
-        (!host.is_empty() && safe(owner) && safe(repo)).then(|| Self {
+        (!host.is_empty() && safe_segment(owner) && safe_segment(repo)).then(|| Self {
             host: host.to_string(),
             owner: owner.to_string(),
             repo: repo.to_string(),
@@ -1037,18 +1085,26 @@ pub fn pr_ref(store: &Store, id: &str) -> Result<Option<PrRef>> {
     Ok(None)
 }
 
-/// The GitHub owner of `repo`, from any PR URL of that repo already in memory.
+/// The GitHub owner of `repo`, from any PR URL or `pr:owner/repo#n` id of that repo in memory.
 fn owner_of(store: &Store, repo: &str) -> Result<Option<String>> {
     let urls: Vec<String> = store
         .conn
         .prepare_cached("SELECT alias FROM aliases WHERE alias LIKE 'https://github.com/%/pull/%'")?
         .query_map([], |r| r.get(0))?
         .collect::<std::result::Result<_, _>>()?;
-    Ok(urls
+    if let Some(r) = urls
         .iter()
         .filter_map(|u| PrRef::parse_url(u))
         .find(|r| r.repo.eq_ignore_ascii_case(repo))
-        .map(|r| r.owner))
+    {
+        return Ok(Some(r.owner));
+    }
+    Ok(store
+        .conn
+        .prepare_cached("SELECT id FROM nodes WHERE id LIKE 'pr:%/' || ?1 || '#%' LIMIT 1")?
+        .query_row([repo.to_lowercase()], |r| r.get::<_, String>(0))
+        .optional()?
+        .and_then(|id| Some(id[3..].split_once('/')?.0.to_string())))
 }
 
 /// Re-check every active PR with gh. Returns how many changed.

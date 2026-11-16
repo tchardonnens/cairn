@@ -67,7 +67,7 @@ fn changed_source_files_flag_facts_stale() {
 
     let out = s.recall("mod:a", RecallOpts::default()).unwrap();
     assert!(
-        out.contains("a() is a no-op (#1, src/a.rs:1) ⚠ stale"),
+        out.contains("a() is a no-op (#1, ") && out.contains(", src/a.rs:1) ⚠ stale"),
         "{out}"
     );
 

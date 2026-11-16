@@ -1,4 +1,4 @@
-//! Graph operations: write (remember / supersede / forget / confirm) and read (recall).
+//! Graph operations: write (remember / supersede / forget) and read (recall).
 
 use crate::db::Result;
 use crate::embed::{EmbedHandle, EmbedState};
@@ -261,7 +261,14 @@ impl Store {
         if let Some(h) = stmt.query_row([&lower], |r| r.get(0)).optional()? {
             return Ok(Some(h));
         }
-        Ok(stmt.query_row([&id], |r| r.get(0)).optional()?)
+        if let Some(h) = stmt.query_row([&id], |r| r.get(0)).optional()? {
+            return Ok(Some(h));
+        }
+        // Any spelling of a PR (`pr:repo-12`, `repo#12`, a URL) finds the canonical entity.
+        match crate::pr::canonical_id(self, reference)? {
+            Some(c) if c != id => self.resolve(&c),
+            _ => Ok(None),
+        }
     }
 
     pub(crate) fn node_rowid(&self, id: &str) -> Result<i64> {
@@ -318,10 +325,12 @@ impl Store {
         if id.is_empty() {
             return Err("entity id must not be empty".into());
         }
-        // An id that matches an existing alias refers to that entity.
+        // An id that matches an existing alias refers to that entity; a new PR gets the
+        // canonical `pr:owner/repo#n` id, keeping the spelling it was given as an alias.
+        let pr_id = crate::pr::canonical_id(self, &e.id)?;
         let id = match self.resolve(&e.id)? {
             Some(existing) => existing,
-            None => id,
+            None => pr_id.clone().unwrap_or(id),
         };
         let exists: bool = self
             .conn
@@ -346,12 +355,11 @@ impl Store {
                 ])?;
         } else {
             let name = e.name.clone().unwrap_or_else(|| e.id.trim().to_string());
-            let kind = e
-                .kind
-                .as_deref()
-                .map(slug_rel)
-                .filter(|k| !k.is_empty())
-                .unwrap_or_else(|| "thing".into());
+            let kind = match e.kind.as_deref().map(slug_rel).filter(|k| !k.is_empty()) {
+                _ if pr_id.is_some() => crate::pr::PR_TYPE.to_string(),
+                Some(k) => k,
+                None => type_from_prefix(&id),
+            };
             self.conn
                 .prepare_cached(
                     "INSERT INTO nodes(id, name, type, summary, created_at, updated_at, pinned)
@@ -369,6 +377,9 @@ impl Store {
         if let Some(n) = &e.name {
             self.add_alias(n, &id)?;
         }
+        if pr_id.is_some() {
+            self.add_alias(&e.id, &id)?;
+        }
         for a in &e.aliases {
             self.add_alias(a, &id)?;
         }
@@ -380,6 +391,21 @@ impl Store {
     fn ensure_entity(&self, reference: &str, report: &mut RememberReport) -> Result<String> {
         if let Some(id) = self.resolve(reference)? {
             return Ok(id);
+        }
+        let slug = slug_id(reference);
+        if crate::pr::canonical_id(self, reference)?.is_none() {
+            if !slug.contains(':') {
+                return Err(format!(
+                    "unknown entity `{reference}`: use a namespaced id like `svc:{slug}`, or declare it in `entities` with a type"
+                )
+                .into());
+            }
+            if let Some(near) = self.near_duplicate(&slug)? {
+                return Err(format!(
+                    "unknown entity `{reference}`; did you mean `{near}`? Use that id, or declare `{reference}` in `entities` to create it"
+                )
+                .into());
+            }
         }
         let (id, _) = self.upsert_entity(&EntityIn {
             id: reference.to_string(),
@@ -393,6 +419,30 @@ impl Store {
         Ok(id)
     }
 
+    /// An existing id that `id` most likely misspells: the same name under another
+    /// prefix (`task:con-1` vs `issue:con-1`), or a small typo with the same numbers.
+    fn near_duplicate(&self, id: &str) -> Result<Option<String>> {
+        let Some((prefix, name)) = id.split_once(':') else {
+            return Ok(None);
+        };
+        let digits = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
+        let ids: Vec<String> = self
+            .conn
+            .prepare_cached("SELECT id FROM nodes WHERE id LIKE ?1 || ':%' OR id LIKE '%:' || ?2")?
+            .query_map(params![prefix, name], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(ids.into_iter().find(|other| {
+            let Some((p, n)) = other.split_once(':') else {
+                return false;
+            };
+            (n == name && p != prefix)
+                || (p == prefix
+                    && name.len() >= 6
+                    && digits(n) == digits(name)
+                    && crate::util::osa_distance(n, name, 2).is_some())
+        }))
+    }
+
     /// Add a fact to an entity. Returns `Some(id)` when new, `None` when it was
     /// already known (in which case it is re-confirmed: its stale flag is cleared).
     pub fn add_observation(
@@ -401,11 +451,11 @@ impl Store {
         text: &str,
         source: Option<&str>,
     ) -> Result<Option<i64>> {
-        let text = text.trim();
+        let t = now();
+        let text = strip_same_day(text.trim(), t);
         if text.is_empty() {
             return Err("observation text must not be empty".into());
         }
-        let t = now();
         let norm = norm_text(text);
         let spath = source.and_then(|s| source_path(s, &self.root));
         let n = self
@@ -610,20 +660,157 @@ impl Store {
         Ok(format!("Forgot fact #{id}."))
     }
 
-    /// Mark facts as re-verified (clears the stale flag).
-    pub fn confirm(&mut self, ids: &[i64]) -> Result<usize> {
+    /// Fold entity `from` into `into`: its facts, relations and aliases move over (facts
+    /// `into` already has are dropped), `from`'s id becomes an alias, and `from` is deleted.
+    pub fn merge_entity(&self, from: &str, into: &str) -> Result<()> {
+        if from == into {
+            return Ok(());
+        }
+        let c = &self.conn;
+        let dup_facts: Vec<i64> = c
+            .prepare(
+                "SELECT a.id FROM observations a JOIN observations b
+                   ON b.node_id = ?2 AND b.norm = a.norm AND b.valid_to IS NULL
+                 WHERE a.node_id = ?1 AND a.valid_to IS NULL",
+            )?
+            .query_map(params![from, into], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        for id in dup_facts {
+            self.set_text(id * 2 + 1, None)?;
+            c.execute("DELETE FROM observations WHERE id = ?1", [id])?;
+        }
+        c.execute(
+            "UPDATE observations SET node_id = ?2 WHERE node_id = ?1",
+            params![from, into],
+        )?;
+        // Relations: drop the ones `into` already has (or that would become self-loops).
+        c.execute(
+            "DELETE FROM edges WHERE valid_to IS NULL AND (
+               (src = ?1 AND (dst = ?2 OR EXISTS (SELECT 1 FROM edges x WHERE x.valid_to IS NULL
+                  AND x.src = ?2 AND x.rel = edges.rel AND x.dst = edges.dst)))
+            OR (dst = ?1 AND (src = ?2 OR EXISTS (SELECT 1 FROM edges x WHERE x.valid_to IS NULL
+                  AND x.dst = ?2 AND x.rel = edges.rel AND x.src = edges.src))))",
+            params![from, into],
+        )?;
+        c.execute(
+            "UPDATE edges SET src = ?2 WHERE src = ?1",
+            params![from, into],
+        )?;
+        c.execute(
+            "UPDATE edges SET dst = ?2 WHERE dst = ?1",
+            params![from, into],
+        )?;
+        c.execute(
+            "UPDATE OR IGNORE aliases SET node_id = ?2 WHERE node_id = ?1",
+            params![from, into],
+        )?;
+        let (name, rowid): (String, i64) =
+            c.query_row("SELECT name, rowid FROM nodes WHERE id = ?1", [from], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        self.set_text(rowid * 2, None)?;
+        c.execute("DELETE FROM nodes WHERE id = ?1", [from])?;
+        self.add_alias(from, into)?;
+        if name != from {
+            self.add_alias(&name, into)?;
+        }
+        self.reindex_node(into)
+    }
+
+    /// Repair what older versions let in: PR entities under non-canonical ids or types,
+    /// prefixed entities typed `thing`, and entities with neither facts nor relations.
+    /// Returns one line per change; `apply` false only reports.
+    pub fn tidy(&self, apply: bool) -> Result<Vec<String>> {
+        let mut log = Vec::new();
         let tx = crate::db::write_tx(&self.conn)?;
-        let mut n = 0;
-        {
-            let mut stmt = self
-                .conn
-                .prepare_cached("UPDATE observations SET stale = 0 WHERE id = ?1 AND stale = 1")?;
-            for id in ids {
-                n += stmt.execute([id])?;
+        let nodes: Vec<(String, String)> = self
+            .conn
+            .prepare("SELECT id, type FROM nodes ORDER BY created_at")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        for (id, kind) in &nodes {
+            if !id.starts_with("pr:") {
+                continue;
+            }
+            let Some(canon) = crate::pr::canonical_id(self, id)? else {
+                continue;
+            };
+            let mut merged = false;
+            if &canon != id {
+                let exists = self
+                    .conn
+                    .query_row("SELECT 1 FROM nodes WHERE id = ?1", [&canon], |_| Ok(()))
+                    .optional()?
+                    .is_some();
+                log.push(if exists {
+                    format!("merge `{id}` into `{canon}`")
+                } else {
+                    format!("rename `{id}` to `{canon}`")
+                });
+                merged = exists;
+                if apply {
+                    if exists {
+                        self.merge_entity(id, &canon)?;
+                    } else {
+                        self.conn.execute(
+                            "UPDATE nodes SET id = ?2 WHERE id = ?1",
+                            params![id, canon],
+                        )?;
+                        self.add_alias(id, &canon)?;
+                        self.reindex_node(&canon)?;
+                    }
+                }
+            }
+            if !merged && kind != crate::pr::PR_TYPE {
+                log.push(format!("type `{canon}` as {}", crate::pr::PR_TYPE));
+                if apply {
+                    self.conn.execute(
+                        "UPDATE nodes SET type = ?2 WHERE id = ?1",
+                        params![canon, crate::pr::PR_TYPE],
+                    )?;
+                    self.reindex_node(&canon)?;
+                }
+            }
+        }
+        let things: Vec<String> = self
+            .conn
+            .prepare("SELECT id FROM nodes WHERE type = 'thing' AND id NOT LIKE 'pr:%'")?
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        for id in things {
+            let t = type_from_prefix(&id);
+            if t != "thing" {
+                log.push(format!("type `{id}` as {t}"));
+                if apply {
+                    self.conn
+                        .execute("UPDATE nodes SET type = ?2 WHERE id = ?1", params![id, t])?;
+                    self.reindex_node(&id)?;
+                }
+            }
+        }
+        let orphans: Vec<String> = self
+            .conn
+            .prepare(
+                "SELECT id FROM nodes n WHERE pinned = 0
+                   AND NOT EXISTS (SELECT 1 FROM observations o WHERE o.node_id = n.id AND o.valid_to IS NULL)
+                   AND NOT EXISTS (SELECT 1 FROM edges e WHERE (e.src = n.id OR e.dst = n.id) AND e.valid_to IS NULL)",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        for id in orphans {
+            log.push(format!("delete empty `{id}` (no facts, no relations)"));
+            if apply {
+                let rowid = self.node_rowid(&id)?;
+                self.set_text(rowid * 2, None)?;
+                self.conn
+                    .execute("DELETE FROM nodes WHERE id = ?1", [&id])?;
             }
         }
         tx.commit()?;
-        Ok(n)
+        if apply {
+            self.after_write();
+        }
+        Ok(log)
     }
 
     pub fn stats(&self) -> Result<Stats> {
@@ -716,20 +903,35 @@ impl Store {
         }
         let mut rendered_seeds = Vec::new();
         let mut truncated = 0usize;
+        // A filter-only listing is a brief: fewer facts per entity, and entities past the
+        // budget still get a one-line index entry instead of vanishing.
+        let listing = query.trim().is_empty();
+        let mut index: Vec<String> = Vec::new();
         for (id, _, is_seed) in &order {
             let block = self.render_node(
                 id,
                 *is_seed,
                 matched_obs.get(id).map(Vec::as_slice).unwrap_or(&[]),
                 *is_seed && hits.only_matched_facts,
+                if listing { 4 } else { 12 },
             )?;
             if !out.is_empty() && out.len() + block.len() > budget_chars {
-                truncated += 1;
+                if listing && *is_seed {
+                    index.push(self.index_line(id)?);
+                } else {
+                    truncated += 1;
+                }
                 continue;
             }
             out.push_str(&block);
             if *is_seed {
                 rendered_seeds.push(id.clone());
+            }
+        }
+        if !index.is_empty() {
+            let _ = writeln!(out, "Also matching (recall by id for facts):");
+            for line in &index {
+                let _ = writeln!(out, "{line}");
             }
         }
         if truncated > 0 {
@@ -756,12 +958,41 @@ impl Store {
         Ok(out)
     }
 
+    /// One line for an entity in a listing's overflow index: name, id, type, the state
+    /// line it is tracked by (`Status:`/`State:`) or its summary.
+    fn index_line(&self, id: &str) -> Result<String> {
+        let (name, kind, summary): (String, String, Option<String>) = self
+            .conn
+            .prepare_cached("SELECT name, type, summary FROM nodes WHERE id = ?1")?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let status: Option<String> = self
+            .conn
+            .prepare_cached(
+                "SELECT text FROM observations WHERE node_id = ?1 AND valid_to IS NULL
+                 AND (text LIKE 'Status:%' OR text LIKE 'State:%') ORDER BY id DESC LIMIT 1",
+            )?
+            .query_row([id], |r| r.get(0))
+            .optional()?;
+        let title = if name == id {
+            format!("`{id}`")
+        } else {
+            format!("{name} `{id}`")
+        };
+        let mut line = format!("- {title} · {kind}");
+        if let Some(x) = status.or(summary).filter(|x| !x.is_empty()) {
+            let short: String = x.chars().take(100).collect();
+            let _ = write!(line, " · {short}");
+        }
+        Ok(line)
+    }
+
     fn render_node(
         &self,
         id: &str,
         is_seed: bool,
         matched: &[i64],
         only_matched: bool,
+        seed_cap: usize,
     ) -> Result<String> {
         let (name, kind, summary, pinned): (String, String, Option<String>, bool) = self
             .conn
@@ -786,14 +1017,20 @@ impl Store {
         }
 
         // Facts: text matches first, then newest.
-        let cap = if is_seed { 12 } else { 3 };
+        let cap = if is_seed { seed_cap } else { 3 };
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, text, source, stale FROM observations
+            "SELECT id, text, source, stale, created_at FROM observations
              WHERE node_id = ?1 AND valid_to IS NULL ORDER BY created_at DESC, id DESC LIMIT 200",
         )?;
-        let mut facts: Vec<(i64, String, Option<String>, bool)> = stmt
+        let mut facts: Vec<(i64, String, Option<String>, bool, i64)> = stmt
             .query_map([id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get::<_, i64>(3)? != 0,
+                    r.get(4)?,
+                ))
             })?
             .collect::<std::result::Result<_, _>>()?;
         if only_matched {
@@ -801,8 +1038,9 @@ impl Store {
         }
         let total = facts.len();
         facts.sort_by_key(|f| !matched.contains(&f.0));
-        for (oid, text, source, stale) in facts.iter().take(cap) {
-            let _ = write!(s, "- {text} (#{oid}");
+        for (oid, text, source, stale, at) in facts.iter().take(cap) {
+            // The stored date, so facts don't need a hand-typed one.
+            let _ = write!(s, "- {text} (#{oid}, {}", crate::backup::day_string(*at));
             if let Some(src) = source {
                 let _ = write!(s, ", {src}");
             }
@@ -902,5 +1140,37 @@ impl Store {
             );
         }
         Ok(out)
+    }
+}
+
+/// The type an unnamed entity gets from its id prefix: `svc:auth` -> `service`,
+/// `incident:x` -> `incident`; `thing` when the id has no prefix.
+fn type_from_prefix(id: &str) -> String {
+    let Some((prefix, rest)) = id.split_once(':') else {
+        return "thing".into();
+    };
+    let t = match prefix {
+        "pr" => crate::pr::PR_TYPE,
+        "svc" => "service",
+        "mod" => "module",
+        "db" => "database",
+        "lib" => "library",
+        "ticket" => "issue",
+        p if !rest.is_empty() && !p.is_empty() && p.chars().all(|c| c.is_ascii_lowercase()) => p,
+        _ => "thing",
+    };
+    t.to_string()
+}
+
+/// Drop a leading `2026-11-05: ` / `2026-11-05 — ` that only repeats the day the fact is
+/// recorded; recall prints that date. A different day is real information and stays.
+fn strip_same_day(text: &str, t: i64) -> &str {
+    let day = crate::backup::day_string(t);
+    match text.strip_prefix(day.as_str()) {
+        Some(rest) if rest.starts_with([':', ' ', '-', '—', ',']) => {
+            let rest = rest.trim_start_matches([':', ' ', '-', '—', ',']);
+            if rest.is_empty() { text } else { rest }
+        }
+        _ => text,
     }
 }

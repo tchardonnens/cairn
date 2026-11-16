@@ -38,7 +38,8 @@ Skip: transient task state, things obvious from a file name, anything you are un
 
 Conventions:
 - **Entity ids** are lowercase and namespaced: `svc:auth`, `mod:billing/retry`, `file:src/db.rs`, `concept:idempotency`, `decision:sqlite-over-neo4j`, `person:ina`, `convention:errors`. Reuse ids from a recall instead of inventing near-duplicates; names and aliases also resolve.
-- **Facts** are short, standalone sentences that still make sense out of context.
+- **Facts** are short, standalone sentences that still make sense out of context. Don't start them with today's date: recall shows the day each fact was recorded.
+- **New entities** referenced from a fact or relation need a namespaced id (`incident:…`, `task:…`); the prefix sets the type. Pull requests are `pr:<owner>/<repo>#<n>`; any other spelling (URL, `repo#n`) maps to it.
 - **Always pass `source`** for facts derived from code or docs: `src/auth/mint.rs`, `src/auth/mint.rs:42`, or a URL. When that file changes in a later commit, the fact is flagged ⚠ stale automatically.
 - Give new entities a `type` and one-line `summary`. Use `pinned: true` sparingly, for the handful of things that should always rank first.
 
@@ -49,5 +50,6 @@ A focus (`focus:<slug>`, type `focus`) is one thread of work the user is driving
 ## Keeping it correct
 
 - A fact changed? `supersede` it by `#id` with `new_text`. Don't add a contradicting fact next to it.
-- A ⚠ stale fact you re-checked and found still true: `confirm` its id. Found false: `supersede` it.
+- A fact that stopped being true without a replacement (a resolved blocker, a done step): `supersede` it without `new_text`.
+- A ⚠ stale fact you re-checked and found still true: re-save it with `remember` (same text) to clear the flag. Found false: `supersede` it.
 - Saved something wrong or that should never have been stored: `forget` it.

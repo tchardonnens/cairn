@@ -20,6 +20,7 @@ USAGE:
   cairn jobs show <ID>          A job's prompt and log
   cairn jobs cancel <ID>        Cancel a queued or running job
   cairn jobs work               Run queued jobs in the foreground until none are left
+  cairn tidy [--apply]          Merge duplicate PR entities, fix types, drop empty entities
   cairn stats                   Counts of entities, facts, relations, stale items
   cairn refresh                 Flag facts stale from git changes since last run
   cairn path                    Print the database path in use
@@ -238,6 +239,27 @@ fn run() -> db::Result<ExitCode> {
             }
         }
         "jobs" => return jobs_command(rest),
+        "tidy" => {
+            let apply = rest.iter().any(|a| a == "--apply");
+            let store = hooks::open_store(None)?;
+            if apply {
+                let db_path = db::resolve_db_path(None);
+                let settings = cairn::backup::Settings::from_env();
+                cairn::backup::run(&store.conn, &db_path, &store.root, &settings, true)?;
+            }
+            let log = store.tidy(apply)?;
+            for l in &log {
+                println!("{l}");
+            }
+            match (log.is_empty(), apply) {
+                (true, _) => println!("Nothing to tidy."),
+                (false, false) => println!(
+                    "{} changes. Run `cairn tidy --apply` to make them (a backup is taken first).",
+                    log.len()
+                ),
+                (false, true) => println!("Applied {} changes.", log.len()),
+            }
+        }
         "backup" => return backup_command(rest),
         "export" => {
             let store = hooks::open_store(None)?;

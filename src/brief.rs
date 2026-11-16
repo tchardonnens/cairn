@@ -66,7 +66,7 @@ pub fn brief(store: &Store, budget_tokens: usize) -> Result<String> {
             .collect::<std::result::Result<_, _>>()?;
         let _ = writeln!(
             out,
-            "\n⚠ {} facts may be stale (their source changed). Verify before relying on them, then `confirm` or `supersede`:",
+            "\n⚠ {} facts may be stale (their source changed). Verify before relying on them, then re-save it with `remember` (still true) or `supersede` it:",
             st.stale
         );
         for (id, node, text, path) in rows {
@@ -201,7 +201,7 @@ pub fn stale_notice(store: &Store) -> Result<Option<String>> {
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<std::result::Result<_, _>>()?;
     let mut out = format!(
-        "cairn: {} remembered facts may be stale (their source files changed). Verify before relying on them, then `confirm` or `supersede`:\n",
+        "cairn: {} remembered facts may be stale (their source files changed). Verify before relying on them, then re-save it with `remember` (still true) or `supersede` it:\n",
         st.stale
     );
     for (id, node, text, path) in rows {

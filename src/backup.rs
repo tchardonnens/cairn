@@ -449,7 +449,7 @@ fn parse_stamp(s: &str) -> Option<i64> {
 }
 
 /// `2026-11-02` for a Unix time (UTC).
-pub(crate) fn day_string(t: i64) -> String {
+pub fn day_string(t: i64) -> String {
     let (y, m, d) = civil(t.div_euclid(86400));
     format!("{y:04}-{m:02}-{d:02}")
 }

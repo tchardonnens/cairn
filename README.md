@@ -44,8 +44,7 @@ To prebuild it, or for any other MCP client, run `cargo install --path .` and re
 |---|---|
 | `recall(query?, mode?, filter?)` | Search by id, exact text, keywords (typos forgiven) and meaning. Filters: `type`, `namespace`, `source`, `related_to`, `since`, `stale`, `pinned`. |
 | `remember(entities[], observations[], relations[])` | Batched, idempotent save. Facts can cite a file or URL. |
-| `supersede(fact_id, new_text?)` | Retire a fact that changed, optionally with its replacement. |
-| `confirm(fact_ids[])` | Clear the stale flag after re-checking. |
+| `supersede(fact_id, new_text?)` | Retire a fact that changed, with its replacement; without `new_text` when it simply stopped being true. |
 | `forget(entity \| fact_id)` | Delete something that was wrong. |
 | `next()` | What needs attention (see [Agent jobs](#agent-jobs)). |
 

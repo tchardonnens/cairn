@@ -230,7 +230,13 @@ fn traversal_terminates_on_cycles_self_loops_and_cliques() {
             }
         }
     }
-    remember(&mut s, json!({"relations": rels}));
+    let ents: Vec<_> = ["a", "b", "c"]
+        .into_iter()
+        .map(String::from)
+        .chain((0..40).map(|i| format!("k{i}")))
+        .map(|id| json!({"id": id, "type": "thing"}))
+        .collect();
+    remember(&mut s, json!({"entities": ents, "relations": rels}));
 
     for depth in 0..=2u8 {
         let out = s
@@ -276,4 +282,180 @@ fn traversal_terminates_on_cycles_self_loops_and_cliques() {
 fn empty_brief_explains_itself() {
     let s = store();
     assert!(brief(&s, 2000).unwrap().contains("empty"));
+}
+
+#[test]
+fn pr_references_map_to_one_canonical_entity() {
+    let mut s = store();
+    remember(
+        &mut s,
+        json!({"entities": [{"id": "pr:acme/shop#7", "type": "pull_request", "name": "#7 retry",
+                              "aliases": ["https://github.com/acme/shop/pull/7"]}]}),
+    );
+    // Other spellings of the same PR resolve to it instead of creating twins.
+    for spelling in [
+        "pr:shop-7",
+        "pr:shop#7",
+        "shop#7",
+        "pr:7",
+        "https://github.com/acme/shop/pull/7",
+    ] {
+        assert_eq!(
+            s.resolve(spelling).unwrap().as_deref(),
+            Some("pr:acme/shop#7"),
+            "{spelling}"
+        );
+    }
+    let r = remember(
+        &mut s,
+        json!({"observations": [{"entity": "pr:shop-7", "text": "approved"},
+                                {"entity": "pr:shop-8", "text": "draft"}]}),
+    );
+    assert_eq!(r.observations_added[0].0, "pr:acme/shop#7");
+    // A new PR gets the canonical id and type, not `thing`.
+    assert_eq!(r.observations_added[1].0, "pr:acme/shop#8");
+    let ty: String = s
+        .conn
+        .query_row(
+            "SELECT type FROM nodes WHERE id = 'pr:acme/shop#8'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ty, "pull_request");
+    let out = s.recall("pr:shop-8", RecallOpts::default()).unwrap();
+    assert!(out.contains("`pr:acme/shop#8`"), "{out}");
+}
+
+#[test]
+fn unknown_references_are_rejected_or_typed_by_prefix() {
+    let mut s = store();
+    remember(
+        &mut s,
+        json!({"entities": [{"id": "issue:con-3748", "type": "issue"}]}),
+    );
+    let bad = |s: &mut Store, v: serde_json::Value| {
+        s.remember(&serde_json::from_value(v).unwrap())
+            .unwrap_err()
+            .to_string()
+    };
+    let e = bad(
+        &mut s,
+        json!({"observations": [{"entity": "x", "text": "t"}]}),
+    );
+    assert!(e.contains("namespaced id"), "{e}");
+    let e = bad(
+        &mut s,
+        json!({"observations": [{"entity": "task:con-3748", "text": "t"}]}),
+    );
+    assert!(e.contains("did you mean `issue:con-3748`"), "{e}");
+    let r = remember(
+        &mut s,
+        json!({"observations": [{"entity": "incident:db-down", "text": "t"}]}),
+    );
+    assert_eq!(r.auto_created, ["incident:db-down"]);
+    let ty: String = s
+        .conn
+        .query_row(
+            "SELECT type FROM nodes WHERE id = 'incident:db-down'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ty, "incident");
+}
+
+#[test]
+fn facts_show_their_date_and_drop_a_repeated_one() {
+    let mut s = store();
+    let today = cairn::backup::day_string(cairn::util::now());
+    remember(
+        &mut s,
+        json!({"entities": [{"id": "svc:a", "type": "service"}],
+               "observations": [{"entity": "svc:a", "text": format!("{today}: deployed v2")},
+                                {"entity": "svc:a", "text": "2020-01-02: first launch"}]}),
+    );
+    let out = s.recall("svc:a", RecallOpts::default()).unwrap();
+    assert!(
+        out.contains(&format!("- deployed v2 (#1, {today})")),
+        "{out}"
+    );
+    assert!(
+        out.contains("2020-01-02: first launch"),
+        "a different day is kept: {out}"
+    );
+}
+
+#[test]
+fn filter_listings_index_what_does_not_fit() {
+    let mut s = store();
+    for i in 0..20 {
+        remember(
+            &mut s,
+            json!({"entities": [{"id": format!("focus:f{i}"), "type": "focus", "name": format!("Focus {i}")}],
+                   "observations": [{"entity": format!("focus:f{i}"), "text": format!("Status: step {i} {}", "x".repeat(300))}]}),
+        );
+    }
+    let out = s
+        .recall(
+            "",
+            RecallOpts {
+                limit: 25,
+                budget_tokens: 600,
+                filter: serde_json::from_value(json!({"type": "focus"})).unwrap(),
+                ..RecallOpts::default()
+            },
+        )
+        .unwrap();
+    assert!(out.contains("Also matching"), "{out}");
+    assert_eq!(
+        out.matches("focus:f").count(),
+        20,
+        "every focus is listed: {out}"
+    );
+}
+
+#[test]
+fn tidy_merges_pr_twins_and_drops_empty_entities() {
+    let mut s = store();
+    remember(
+        &mut s,
+        json!({"entities": [{"id": "pr:acme/shop#7", "type": "pull_request", "aliases": ["https://github.com/acme/shop/pull/7"]}],
+               "observations": [{"entity": "pr:acme/shop#7", "text": "State: open"}]}),
+    );
+    // Rows written by older versions, behind the API's back.
+    s.conn
+        .execute_batch(
+            "INSERT INTO nodes(id, name, type, created_at, updated_at) VALUES
+           ('pr:shop-7', 'pr:shop-7', 'thing', 1, 1), ('svc:x', 'svc:x', 'thing', 1, 1),
+           ('junk', 'junk', 'thing', 1, 1);
+         INSERT INTO observations(node_id, text, norm, created_at) VALUES
+           ('pr:shop-7', 'reviewed by ina', 'reviewed by ina', 1), ('svc:x', 'up', 'up', 1);",
+        )
+        .unwrap();
+    let plan = s.tidy(false).unwrap();
+    assert_eq!(plan.len(), 3, "{plan:?}");
+    s.tidy(true).unwrap();
+    assert!(s.tidy(false).unwrap().is_empty());
+    let facts: i64 = s
+        .conn
+        .query_row(
+            "SELECT count(*) FROM observations WHERE node_id = 'pr:acme/shop#7'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(facts, 2);
+    assert_eq!(
+        s.resolve("pr:shop-7").unwrap().as_deref(),
+        Some("pr:acme/shop#7")
+    );
+    let ty: String = s
+        .conn
+        .query_row("SELECT type FROM nodes WHERE id = 'svc:x'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(ty, "service");
+    assert!(s.resolve("junk").unwrap().is_none());
 }

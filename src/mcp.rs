@@ -45,7 +45,7 @@ pub fn tools() -> Value {
       {
         "name": "remember",
         "title": "Save to project memory",
-        "description": "Save durable knowledge in one batched, idempotent call. Entities are upserted by id (lowercase, namespaced like 'svc:auth', 'file:src/db.rs', 'decision:use-sqlite'). Facts are short standalone statements attached to an entity; give `source` (file path, path:line, or URL) whenever possible so the fact can be flagged stale when that file changes. Relations link entities (rel in snake_case: depends_on, calls, owns, part_of, decided_by, replaces). Unknown entity references are auto-created. Re-saving a known fact re-confirms it.",
+        "description": "Save durable knowledge in one batched, idempotent call. Entities are upserted by id (lowercase, namespaced like 'svc:auth', 'file:src/db.rs', 'decision:use-sqlite'). Facts are short standalone statements attached to an entity; don't start them with a date (recall shows when each was recorded); give `source` (file path, path:line, or URL) whenever possible so the fact can be flagged stale when that file changes. Relations link entities (rel in snake_case: depends_on, calls, owns, part_of, decided_by, replaces). A fact or relation may reference a new entity only by a namespaced id (`incident:x`, `pr:owner/repo#12`); its type comes from the prefix. Unknown unprefixed names and near-misses of existing ids are rejected with the id to use. PR references in any form (URL, `repo#12`, `pr:repo-12`) map to `pr:owner/repo#12`. Re-saving a known fact re-confirms it.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -67,7 +67,7 @@ pub fn tools() -> Value {
       {
         "name": "supersede",
         "title": "Replace an outdated fact",
-        "description": "Retire a fact that is no longer true (kept as history, no longer recalled), optionally recording its replacement in the same call. Pass `fact_id` (+ `new_text`), or `relation` to retire a link.",
+        "description": "Retire a fact that is no longer true (kept as history, no longer recalled). Pass `fact_id` with `new_text` when it changed, `fact_id` alone when it simply stopped being true (a resolved blocker, a finished step), or `relation` to retire a link. A ⚠ stale fact still true after checking: re-save it with `remember` to clear the flag. Something that was wrong from the start: `forget` it instead.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -78,17 +78,6 @@ pub fn tools() -> Value {
           }
         },
         "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}
-      },
-      {
-        "name": "confirm",
-        "title": "Confirm stale facts",
-        "description": "Mark facts flagged ⚠ stale as re-verified after checking them against their source.",
-        "inputSchema": {
-          "type": "object",
-          "properties": {"fact_ids": {"type": "array", "items": {"type": "integer"}}},
-          "required": ["fact_ids"]
-        },
-        "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
       },
       {
         "name": "next",
@@ -167,19 +156,6 @@ pub fn call_tool(store: &mut Store, name: &str, args: &Value) -> Result<String, 
             } else {
                 Err("pass `fact_id` (optionally with `new_text`) or `relation`".into())
             }
-        }
-        "confirm" => {
-            let ids: Vec<i64> = args
-                .get("fact_ids")
-                .and_then(Value::as_array)
-                .ok_or("`fact_ids` is required")?
-                .iter()
-                .filter_map(Value::as_i64)
-                .collect();
-            store
-                .confirm(&ids)
-                .map(|c| format!("Confirmed {c} facts."))
-                .map_err(e)
         }
         "forget" => match (s("entity"), args.get("fact_id").and_then(Value::as_i64)) {
             (Some(ent), _) => store.forget_entity(ent).map_err(e),
