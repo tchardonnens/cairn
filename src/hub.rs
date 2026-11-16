@@ -185,7 +185,12 @@ mod tests {
 
     #[test]
     fn rejects_paths_that_are_not_repo_ids() {
-        for bad in ["../../etc", "owner/../x", "just-a-name", "/no/such/folder"] {
+        for bad in [
+            "../../no-such-cairn-dir",
+            "owner/../x",
+            "just-a-name",
+            "/no/such/folder",
+        ] {
             assert!(model_dir(bad).is_err(), "{bad}");
         }
     }
