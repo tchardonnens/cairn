@@ -182,6 +182,10 @@ fn main() {
     }
 
     let embed = EmbedHandle::load_now();
+    // A model that failed to load would silently score as keyword-only search.
+    if let cairn::embed::EmbedState::Failed(why) = embed.state() {
+        panic!("embedder failed to load: {why}");
+    }
     let modes: Vec<String> = std::env::var("REPLAY_MODES")
         .unwrap_or_else(|_| "hybrid,keyword,semantic".into())
         .split(',')
