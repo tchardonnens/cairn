@@ -75,6 +75,7 @@ Put settings in `~/.config/cairn/env`. This works with every host, including Cod
 | Setting | Default | |
 |---|---|---|
 | `CAIRN_EMBED` | `local` | `local` (Model2Vec, downloaded once), `http` (any OpenAI-compatible endpoint: set `CAIRN_EMBED_URL`, `CAIRN_EMBED_MODEL`, `CAIRN_EMBED_API_KEY`), `hash` or `off` |
+| `CAIRN_EMBED_MODEL` | `minishlab/potion-retrieval-32M` | for `local`, a Hugging Face repo or a folder (for `http`, the model name). `BAAI/bge-small-en-v1.5` (133 MB download) finds more paraphrased matches at about 17 ms per query; cairn adds its query instruction for you |
 | `CAIRN_DB` | per project | use one graph file for everything |
 | `CAIRN_BRIEF` | `off` | at session start, inject `stale` facts only, or the `full` brief |
 | `CAIRN_JOB_CMD` | `codex exec --skip-git-repo-check --cd {cwd} -` | agent command for jobs |
