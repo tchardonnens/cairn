@@ -181,6 +181,12 @@ impl Store {
                AND src IN (SELECT id FROM main.nodes) AND dst IN (SELECT id FROM main.nodes)",
             [t],
         )?;
+        // Last change as of `t`: the newest fact or relation kept, else creation.
+        conn.execute_batch(
+            "UPDATE nodes SET updated_at = max(created_at,
+               coalesce((SELECT max(created_at) FROM observations o WHERE o.node_id = nodes.id), 0),
+               coalesce((SELECT max(created_at) FROM edges e WHERE e.src = nodes.id OR e.dst = nodes.id), 0))",
+        )?;
         tx.commit()?;
         conn.execute_batch("DETACH DATABASE src")?;
         let store = Self::new(conn, root);
@@ -963,17 +969,27 @@ impl Store {
         // budget still get a one-line index entry instead of vanishing.
         let listing = query.trim().is_empty();
         let mut index: Vec<String> = Vec::new();
+        let mut index_chars = 0usize;
         for (id, _, is_seed) in &order {
             let block = self.render_node(
                 id,
                 *is_seed,
                 matched_obs.get(id).map(Vec::as_slice).unwrap_or(&[]),
                 *is_seed && hits.only_matched_facts,
-                if listing { 4 } else { 12 },
+                // The best match gets room for detail; the rest stay short so more entities fit.
+                if listing || !rendered_seeds.is_empty() {
+                    4
+                } else {
+                    12
+                },
             )?;
             if !out.is_empty() && out.len() + block.len() > budget_chars {
-                if listing && *is_seed {
-                    index.push(self.index_line(id)?);
+                // Past the budget an entity still gets a one-line index entry (until a
+                // quarter-budget cap), so it can be recalled by id instead of vanishing.
+                if (listing || index_chars < budget_chars / 4) && (*is_seed || !listing) {
+                    let line = self.index_line(id)?;
+                    index_chars += line.len();
+                    index.push(line);
                 } else {
                     truncated += 1;
                 }

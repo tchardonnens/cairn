@@ -149,10 +149,18 @@ fn main() {
     }
 
     let embed = EmbedHandle::load_now();
-    let modes = ["hybrid", "keyword", "semantic"];
+    let modes: Vec<String> = std::env::var("REPLAY_MODES")
+        .unwrap_or_else(|_| "hybrid,keyword,semantic".into())
+        .split(',')
+        .map(str::to_string)
+        .collect();
     // per mode: (cases, any-hit, gold found, gold total, output chars)
-    let mut tot: HashMap<&str, (usize, usize, usize, usize, usize)> = HashMap::new();
+    let mut tot: HashMap<String, (usize, usize, usize, usize, usize)> = HashMap::new();
     let (mut skipped_since, mut skipped_no_gold) = (0, 0);
+    const KS: [usize; 5] = [1, 3, 6, 12, 25];
+    let rank_only = std::env::var_os("REPLAY_RANK").is_some();
+    let text_only = std::env::var_os("REPLAY_TEXT").is_some();
+    let (mut ranked, mut gold_total, mut at_k, mut mrr) = (0usize, 0usize, [0usize; 5], 0.0f64);
     for f in &files {
         for r in session_recalls(f, &fact_node) {
             if r.t < first_fact {
@@ -174,14 +182,78 @@ fn main() {
                 skipped_no_gold += 1;
                 continue;
             }
+            let q = r.args["query"].as_str().unwrap_or("").trim();
+            if text_only
+                && (q.is_empty() || store.resolve(q.trim_matches('"')).ok().flatten().is_some())
+            {
+                continue; // a lookup or a listing, not a search: ranking doesn't apply
+            }
             store.embed_pending().unwrap();
-            for mode in modes {
+            if rank_only {
+                // Where do the needed entities land in the ranked seed list (hybrid, top 25)?
+                let filter: cairn::search::Filter = r
+                    .args
+                    .get("filter")
+                    .and_then(|f| serde_json::from_value(f.clone()).ok())
+                    .unwrap_or_default();
+                let q = r.args["query"].as_str().unwrap_or("");
+                let Ok(hits) = cairn::search::search(
+                    &store,
+                    q,
+                    &cairn::search::SearchOpts {
+                        mode: cairn::search::Mode::Hybrid,
+                        limit: 25,
+                        filter: &filter,
+                        case_sensitive: false,
+                    },
+                ) else {
+                    continue;
+                };
+                ranked += 1;
+                gold_total += gold.len();
+                for (i, (id, _)) in hits.seeds.iter().enumerate() {
+                    if gold.contains(id) {
+                        for (j, k) in KS.iter().enumerate() {
+                            if i < *k {
+                                at_k[j] += 1;
+                            }
+                        }
+                    }
+                }
+                if std::env::var_os("REPLAY_SHOW_MISSES").is_some() {
+                    let got: BTreeSet<&String> = hits.seeds.iter().map(|(id, _)| id).collect();
+                    let miss: Vec<&String> = gold.iter().filter(|g| !got.contains(g)).collect();
+                    if !miss.is_empty() {
+                        println!(
+                            "MISS q={q:?} filter={} -> {miss:?}",
+                            r.args
+                                .get("filter")
+                                .map(|f| f.to_string())
+                                .unwrap_or_default()
+                        );
+                    }
+                }
+                if let Some(i) = hits.seeds.iter().position(|(id, _)| gold.contains(id)) {
+                    mrr += 1.0 / (i + 1) as f64;
+                }
+                continue;
+            }
+            for mode in &modes {
                 let mut args = r.args.clone();
                 args["mode"] = json!(mode);
+                for (var, key) in [
+                    ("REPLAY_LIMIT", "limit"),
+                    ("REPLAY_BUDGET", "budget_tokens"),
+                    ("REPLAY_DEPTH", "depth"),
+                ] {
+                    if let Some(v) = std::env::var(var).ok().and_then(|v| v.parse::<u64>().ok()) {
+                        args[key] = json!(v);
+                    }
+                }
                 let out = call_tool(&mut store, "recall", &args).unwrap_or_default();
                 let ids = shown(&out);
                 let found = gold.iter().filter(|g| ids.contains(*g)).count();
-                let e = tot.entry(mode).or_default();
+                let e = tot.entry(mode.clone()).or_default();
                 e.0 += 1;
                 e.1 += (found > 0) as usize;
                 e.2 += found;
@@ -194,8 +266,21 @@ fn main() {
         "{} session files; skipped {skipped_since} recalls with `since`, {skipped_no_gold} with no pre-existing written entity",
         files.len()
     );
+    if rank_only {
+        let r: Vec<String> = KS
+            .iter()
+            .zip(at_k)
+            .map(|(k, n)| format!("R@{k} {:.1}%", 100.0 * n as f64 / gold_total.max(1) as f64))
+            .collect();
+        println!(
+            "{ranked} cases  {}  MRR {:.3}",
+            r.join("  "),
+            mrr / ranked.max(1) as f64
+        );
+        return;
+    }
     println!("mode      cases  hit@any  entity recall  avg tokens");
-    for mode in modes {
+    for mode in &modes {
         let (n, hit, found, all, chars) = tot.get(mode).copied().unwrap_or_default();
         let n1 = n.max(1) as f64;
         println!(
