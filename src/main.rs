@@ -31,7 +31,8 @@ USAGE:
   cairn backup                  Snapshot this project's graph now
   cairn backup list             Snapshots of this project's graph, newest first
   cairn backup restore <FILE|latest>  Restore a snapshot (the current graph is snapshotted first)
-  cairn export [--out FILE]     The graph as JSON lines (entities, facts, relations; with history)
+  cairn export [--out FILE]     The graph as JSON lines (entities, facts, relations; with history);
+                                FILE.zip holds graph.db (restorable) and graph.jsonl
   cairn pr list [--all]         Pull requests tracked for this project, by state
   cairn pr record <PR> [-R o/r] Track a PR now: URL, number or branch (uses gh when present)
   cairn pr sync                 Re-check open PRs with gh (also runs in the background at session start)
@@ -279,6 +280,9 @@ fn run() -> db::Result<ExitCode> {
         "export" => {
             let store = hooks::open_store(None)?;
             let n = match flag_str(rest, "--out") {
+                Some(path) if path.ends_with(".zip") => {
+                    cairn::backup::export_zip(&store.conn, std::path::Path::new(&path))?
+                }
                 Some(path) => {
                     let mut f = std::io::BufWriter::new(std::fs::File::create(&path)?);
                     let n = cairn::backup::export(&store.conn, &mut f)?;

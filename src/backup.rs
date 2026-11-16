@@ -189,6 +189,34 @@ pub fn run(
     Ok(Outcome::Saved(path))
 }
 
+/// A portable copy of the graph: a zip with `graph.db` (a consistent snapshot that
+/// `cairn backup restore` accepts) and `graph.jsonl` (the readable export).
+pub fn export_zip(conn: &Connection, out: &Path) -> Result<usize> {
+    let tmp = std::env::temp_dir().join(format!("cairn-export-{}-{}", std::process::id(), now()));
+    std::fs::create_dir_all(&tmp)?;
+    let res = (|| -> Result<usize> {
+        conn.execute("VACUUM INTO ?1", [tmp.join("graph.db").to_string_lossy()])?;
+        let mut f = std::io::BufWriter::new(std::fs::File::create(tmp.join("graph.jsonl"))?);
+        let n = export(conn, &mut f)?;
+        std::io::Write::flush(&mut f)?;
+        let out = std::path::absolute(out)?;
+        let _ = std::fs::remove_file(&out); // zip would add to an existing archive
+        let ok = Command::new("zip")
+            .args(["-q", "-X"])
+            .arg(&out)
+            .args(["graph.db", "graph.jsonl"])
+            .current_dir(&tmp)
+            .status()?
+            .success();
+        if !ok {
+            return Err(format!("zip failed writing {}", out.display()).into());
+        }
+        Ok(n)
+    })();
+    let _ = std::fs::remove_dir_all(&tmp);
+    res
+}
+
 /// Snapshots in a folder, newest first: `(path, unix time, bytes)`.
 pub fn list(dir: &Path) -> Vec<(PathBuf, i64, u64)> {
     let mut out: Vec<(PathBuf, i64, u64)> = std::fs::read_dir(dir)

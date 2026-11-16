@@ -216,13 +216,14 @@ pub fn status_json(sessions: usize, graphs: &[PathBuf]) -> Value {
             )
             .and_then(|c| {
                 c.query_row(
-                    "SELECT count(*), coalesce(sum(created_at >= CAST(strftime('%s','now','localtime','start of day','utc') AS INTEGER)), 0)
+                    "SELECT count(*), coalesce(sum(created_at >= CAST(strftime('%s','now','localtime','start of day','utc') AS INTEGER)), 0),
+                            (SELECT count(*) FROM nodes), (SELECT max(updated_at) FROM nodes)
                      FROM observations WHERE valid_to IS NULL",
                     [],
-                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<i64>>(3)?)),
                 )
             })
-            .unwrap_or((0, 0));
+            .unwrap_or((0, 0, 0, None));
             // `<project>/.cairn/graph.db` is named after the project.
             let name = match p.parent() {
                 Some(d) if d.file_name().is_some_and(|n| n == ".cairn") => d.parent().and_then(|d| d.file_name()),
@@ -234,10 +235,19 @@ pub fn status_json(sessions: usize, graphs: &[PathBuf]) -> Value {
                 "bytes": bytes,
                 "facts": counts.0,
                 "facts_today": counts.1,
+                "entities": counts.2,
+                "updated_at": counts.3,
             })
         })
         .collect();
-    json!({"pid": std::process::id(), "sessions": sessions, "graphs": graphs})
+    json!({
+        "pid": std::process::id(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "exe": std::env::current_exe().ok(),
+        "data_dir": crate::db::data_dir(),
+        "sessions": sessions,
+        "graphs": graphs,
+    })
 }
 
 /// Show the menu bar icon, compiling it with the system `swiftc` on first use.

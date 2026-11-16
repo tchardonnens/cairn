@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "cairn",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "description": "Persistent knowledge graph memory for agents: a low-latency Rust MCP server on SQLite with hybrid search (exact, typo-tolerant keyword, semantic) and git-aware staleness.",
   "author": { "name": "Thomas Chardonnens", "url": "https://github.com/tchardonnens" },
   "homepage": "https://github.com/tchardonnens/cairn",

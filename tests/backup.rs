@@ -258,3 +258,39 @@ fn a_running_server_backs_up_on_its_own() {
     let _ = child.wait();
     assert_eq!(found, 1, "first check on start saves a snapshot");
 }
+
+#[test]
+fn export_zip_holds_a_restorable_db_and_jsonl() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut s = Store::new(
+        cairn::db::open(&tmp.path().join("g.db")).unwrap(),
+        tmp.path().into(),
+    );
+    remember(
+        &mut s,
+        json!({"observations": [{"entity": "svc:auth", "text": "Tokens are JWTs"}]}),
+    );
+    let zip = tmp.path().join("out.zip");
+    assert!(backup::export_zip(&s.conn, &zip).unwrap() > 0);
+    let out = tmp.path().join("x");
+    assert!(
+        Command::new("unzip")
+            .arg("-q")
+            .arg(&zip)
+            .arg("-d")
+            .arg(&out)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::fs::read_to_string(out.join("graph.jsonl"))
+            .unwrap()
+            .contains("Tokens are JWTs")
+    );
+    let copy = Store::new(
+        cairn::db::open(&out.join("graph.db")).unwrap(),
+        tmp.path().into(),
+    );
+    assert_eq!(copy.stats().unwrap().observations, 1);
+}
