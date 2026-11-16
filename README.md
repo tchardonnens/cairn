@@ -84,6 +84,19 @@ Put settings in `~/.config/cairn/env`. This works with every host, including Cod
 | `CAIRN_MENUBAR` | `1` | macOS: `0` hides the menu bar icon (click it for sessions, graph size and growth, export to zip or JSON lines, back up now) |
 | `CAIRN_DAEMON` | `1` | `0` runs each session's server in its own process instead of sharing one background daemon |
 
+### Best search quality: Mistral embeddings
+
+The default local model, `bge-small-en-v1.5`, works offline and finds most searches whose words differ from the stored text ("too many requests from one client" for a fact about HTTP 429). `mistral-embed` finds more of them still. To use it, add this to `~/.config/cairn/env`:
+
+```bash
+CAIRN_EMBED=http
+CAIRN_EMBED_URL=https://api.mistral.ai/v1/embeddings
+CAIRN_EMBED_MODEL=mistral-embed
+CAIRN_EMBED_API_KEY=...   # from console.mistral.ai
+```
+
+The tradeoffs: every entity and fact is sent to Mistral (see [Security notes](#security-notes)), and each `recall` waits for one network round trip. Changing the model re-embeds the graph automatically.
+
 ## Security notes
 
 Some settings send memory off your machine, by design:
