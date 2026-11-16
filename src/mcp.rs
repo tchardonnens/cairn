@@ -210,6 +210,7 @@ pub struct Server {
     store: Option<Store>,
     roots_hint: Option<PathBuf>,
     client_roots: bool,
+    explicit: bool,
 }
 
 impl Server {
@@ -219,7 +220,15 @@ impl Server {
             store: None,
             roots_hint: None,
             client_roots: false,
+            explicit: crate::db::explicit_location(),
         }
+    }
+
+    /// Whether the graph's location is pinned, so client roots aren't needed. Defaults
+    /// to this process's environment; the daemon sets it from the client's.
+    pub fn explicit(mut self, pinned: bool) -> Self {
+        self.explicit = pinned;
+        self
     }
 
     /// A server over an already-open store (tests, embedding).
@@ -254,7 +263,7 @@ impl Server {
             method,
             "notifications/initialized" | "notifications/roots/list_changed"
         ) {
-            if self.client_roots && self.store.is_none() && !crate::db::explicit_location() {
+            if self.client_roots && self.store.is_none() && !self.explicit {
                 return vec![
                     json!({"jsonrpc": "2.0", "id": ROOTS_REQUEST_ID, "method": "roots/list"}),
                 ];
@@ -388,11 +397,17 @@ fn read_line_bounded(
     Ok(Some(false))
 }
 
-pub fn serve(mut server: Server) -> std::io::Result<()> {
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout().lock();
+pub fn serve(server: Server) -> std::io::Result<()> {
+    serve_io(server, std::io::stdin().lock(), std::io::stdout().lock())
+}
+
+/// Serve one client over any line-oriented stream (stdio, or a daemon socket).
+pub fn serve_io(
+    mut server: Server,
+    mut input: impl BufRead,
+    mut stdout: impl Write,
+) -> std::io::Result<()> {
     let mut line = Vec::new();
-    let mut input = stdin.lock();
     loop {
         line.clear();
         let fits = match read_line_bounded(&mut input, &mut line, MAX_LINE_BYTES)? {

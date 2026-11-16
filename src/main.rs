@@ -8,7 +8,8 @@ use std::process::ExitCode;
 const USAGE: &str = "cairn: knowledge graph memory for AI agents
 
 USAGE:
-  cairn serve                   Run the MCP server on stdio
+  cairn serve                   Run the MCP server on stdio (relays to the shared daemon)
+  cairn daemon                  The shared server `serve` starts on demand (CAIRN_DAEMON=0 disables)
   cairn brief [--budget N]      Print the session brief (N tokens, default 2000)
   cairn recall [query] [--mode hybrid|exact|keyword|semantic] [--type T] [--namespace NS]
                [--source PATH] [--related-to ID] [--since 7d] [--case-sensitive] [--depth N] [--budget N]
@@ -91,6 +92,18 @@ fn run() -> db::Result<ExitCode> {
     let rest = &args[args.len().min(1)..];
     match cmd {
         "serve" => {
+            // One shared daemon per machine; this process just relays stdio to it.
+            // CAIRN_DAEMON=0 serves in-process, as does any failure to reach the daemon.
+            #[cfg(unix)]
+            if std::env::var("CAIRN_DAEMON").as_deref() != Ok("0") {
+                match cairn::daemon::connect() {
+                    Some(sock) => {
+                        cairn::daemon::relay(sock)?;
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    None => cairn::log(format_args!("daemon unreachable; serving in-process")),
+                }
+            }
             // The model loads in the background right away; searches skip the semantic
             // channel until it's ready. The store opens on the first tool call, once the
             // client has had a chance to report its workspace (MCP roots).
@@ -105,6 +118,8 @@ fn run() -> db::Result<ExitCode> {
             };
             mcp::serve(mcp::Server::new(Box::new(open)))?;
         }
+        #[cfg(unix)]
+        "daemon" => cairn::daemon::run()?,
         "brief" => {
             let store = hooks::open_store(None)?;
             println!(

@@ -14,7 +14,8 @@ struct Client {
 impl Client {
     fn start(db: &std::path::Path) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_cairn"));
-        cmd.env("XDG_CONFIG_HOME", "/nonexistent-cairn-test-config");
+        cmd.env("XDG_CONFIG_HOME", "/nonexistent-cairn-test-config")
+            .env("CAIRN_DAEMON", "0");
         cmd.env("CAIRN_DB", db);
         Self::spawn(cmd)
     }
@@ -162,7 +163,8 @@ fn full_protocol_roundtrip() {
 
 fn run_hook(db: &std::path::Path, dir: &std::path::Path, brief: Option<&str>) -> String {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cairn"));
-    cmd.env("XDG_CONFIG_HOME", "/nonexistent-cairn-test-config");
+    cmd.env("XDG_CONFIG_HOME", "/nonexistent-cairn-test-config")
+        .env("CAIRN_DAEMON", "0");
     cmd.args(["hook", "session-start"])
         .env("CAIRN_DB", db)
         .env("CLAUDE_PROJECT_DIR", dir)
@@ -247,7 +249,8 @@ fn recall_tool_accepts_modes_and_filters() {
 /// A command for `cairn serve` with no location hints, started from `cwd`.
 fn bare_command(cwd: &std::path::Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cairn"));
-    cmd.env("XDG_CONFIG_HOME", "/nonexistent-cairn-test-config");
+    cmd.env("XDG_CONFIG_HOME", "/nonexistent-cairn-test-config")
+        .env("CAIRN_DAEMON", "0");
     cmd.current_dir(cwd)
         .env_remove("CAIRN_DB")
         .env_remove("CAIRN_PROJECT_DIR")
@@ -325,6 +328,7 @@ fn hosted_command(host_cwd: &std::path::Path, plugin: &std::path::Path) -> Comma
         .env_remove("CAIRN_PROJECT_DIR")
         .env_remove("CLAUDE_PROJECT_DIR")
         .env("XDG_CONFIG_HOME", "/nonexistent-cairn-test-config")
+        .env("CAIRN_DAEMON", "0")
         .env_remove("XDG_DATA_HOME")
         .env("CAIRN_PLUGIN_DIR", plugin)
         .env("CAIRN_EXE", env!("CARGO_BIN_EXE_cairn"))
@@ -386,6 +390,7 @@ fn survives_a_closed_stderr() {
     let tmp = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_cairn"))
         .env("XDG_CONFIG_HOME", "/nonexistent-cairn-test-config")
+        .env("CAIRN_DAEMON", "0")
         .arg("serve")
         .env("CAIRN_DB", tmp.path().join("g.db"))
         .env("CAIRN_EMBED", "local")
@@ -429,4 +434,31 @@ fn survives_a_closed_stderr() {
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+}
+
+#[test]
+fn sessions_share_one_daemon() {
+    let tmp = tempfile::tempdir().unwrap();
+    let start = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cairn"));
+        cmd.env("XDG_CONFIG_HOME", "/nonexistent-cairn-test-config")
+            .env("XDG_DATA_HOME", tmp.path())
+            .env_remove("CAIRN_DAEMON")
+            .env("CAIRN_DB", tmp.path().join("g.db"));
+        Client::spawn(cmd)
+    };
+    let (mut a, mut b) = (start(), start());
+    let (msg, err) = a.call(
+        "remember",
+        json!({"observations": [{"entity": "svc:auth", "text": "Tokens are JWTs"}]}),
+    );
+    assert!(!err, "{msg}");
+    let (out, err) = b.call("recall", json!({"query": "jwt"}));
+    assert!(!err && out.contains("Tokens are JWTs"), "{out}");
+    let socks: Vec<_> = std::fs::read_dir(tmp.path().join("cairn"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".sock"))
+        .collect();
+    assert_eq!(socks.len(), 1, "both sessions use one daemon");
 }

@@ -40,7 +40,8 @@ impl Env {
     }
     fn cairn(&self, args: &[&str], stdin: &str, gh: bool) -> String {
         let mut c = Command::new(env!("CARGO_BIN_EXE_cairn"));
-        c.env("XDG_CONFIG_HOME", "/nonexistent-cairn-test-config");
+        c.env("XDG_CONFIG_HOME", "/nonexistent-cairn-test-config")
+            .env("CAIRN_DAEMON", "0");
         c.args(args)
             .current_dir(self.tmp.path())
             .env("CAIRN_DB", self.db())

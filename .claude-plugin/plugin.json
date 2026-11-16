@@ -1,7 +1,7 @@
 {
   "name": "cairn",
   "displayName": "cairn: project memory",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Persistent knowledge graph memory for agents: a low-latency Rust MCP server on SQLite with hybrid search (exact, typo-tolerant keyword, semantic), metadata filters and git-aware staleness.",
   "author": {
     "name": "Thomas Chardonnens"
