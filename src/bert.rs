@@ -3,7 +3,8 @@
 
 use crate::db::Result;
 use crate::embed::Embedder;
-use ndarray::{Array1, Array2, Axis, s};
+use ndarray::linalg::general_mat_mul;
+use ndarray::{Array1, Array2, ArrayView2, ArrayViewMut2, Axis, concatenate, s};
 use safetensors::SafeTensors;
 use std::path::Path;
 use tokenizers::{Tokenizer, TruncationParams};
@@ -35,10 +36,20 @@ struct Linear {
 }
 
 impl Linear {
-    fn forward(&self, x: &Array2<f32>) -> Array2<f32> {
-        x.dot(&self.w) + &self.b
+    fn forward_into(&self, x: ArrayView2<f32>, out: &mut Array2<f32>) {
+        matmul_into(x, self.w.view(), out.view_mut());
+        *out += &self.b;
     }
 }
+
+/// `out = a·b`.
+fn matmul_into(a: ArrayView2<f32>, b: ArrayView2<f32>, mut out: ArrayViewMut2<f32>) {
+    general_mat_mul(1.0, &a, &b, 0.0, &mut out);
+}
+
+/// Most tokens run through one forward pass. A batch's texts share every matrix
+/// multiply; the cap bounds the activations (about 30 MB at bge-small's widths).
+const MAX_BATCH_TOKENS: usize = 4096;
 
 struct LayerNorm {
     gamma: Array1<f32>,
@@ -68,9 +79,8 @@ struct Embeddings {
 }
 
 struct Layer {
-    query: Linear,
-    key: Linear,
-    value: Linear,
+    /// Query, key and value projections side by side: `[hidden, 3·hidden]`.
+    qkv: Linear,
     attn_out: Linear,
     attn_norm: LayerNorm,
     up: Linear,
@@ -124,40 +134,71 @@ impl Bert {
         })
     }
 
-    fn forward(&self, ids: &[u32]) -> Vec<f32> {
+    /// Embed several token sequences in one pass. They are packed row after row, not
+    /// padded: every projection runs once over all of them, and attention stays
+    /// within each sequence's rows, so a text's vector doesn't depend on its batch.
+    fn forward(&self, seqs: &[Vec<u32>]) -> Vec<Vec<f32>> {
         let w = &self.weights;
         let e = &w.embeddings;
         let hidden = e.word.ncols();
-        let mut x = Array2::from_shape_fn((ids.len(), hidden), |(i, j)| {
-            e.word[[ids[i] as usize, j]] + e.position[[i, j]] + e.token_type[j]
-        });
+        let mut starts = Vec::with_capacity(seqs.len());
+        let mut total = 0;
+        for seq in seqs {
+            starts.push(total);
+            total += seq.len();
+        }
+        let mut x = Array2::zeros((total, hidden));
+        for (seq, &r0) in seqs.iter().zip(&starts) {
+            for (p, &id) in seq.iter().enumerate() {
+                let mut row = x.row_mut(r0 + p);
+                row.assign(&e.word.row(id as usize));
+                row += &e.position.row(p);
+                row += &e.token_type;
+            }
+        }
         e.norm.apply(&mut x);
         let dh = hidden / w.heads;
         let scale = 1.0 / (dh as f32).sqrt();
+        let mut qkv = Array2::zeros((total, 3 * hidden));
+        let mut ctx = Array2::zeros((total, hidden));
+        let mut a = Array2::zeros((total, hidden));
+        let mut up = Array2::zeros((total, w.layers[0].up.w.ncols()));
         for l in &w.layers {
-            let (q, k, v) = (l.query.forward(&x), l.key.forward(&x), l.value.forward(&x));
-            let mut ctx = Array2::zeros(x.raw_dim());
-            for h in 0..w.heads {
-                let cols = s![.., h * dh..(h + 1) * dh];
-                let mut scores = q.slice(cols).dot(&k.slice(cols).t());
-                for mut row in scores.rows_mut() {
-                    let max = row.fold(f32::NEG_INFINITY, |m, v| m.max(*v));
-                    row.mapv_inplace(|v| ((v - max) * scale).exp());
-                    let sum = row.sum();
-                    row /= sum;
+            l.qkv.forward_into(x.view(), &mut qkv);
+            for (seq, &r0) in seqs.iter().zip(&starts) {
+                let rows = r0..r0 + seq.len();
+                let mut scores = Array2::zeros((seq.len(), seq.len()));
+                for c in (0..hidden).step_by(dh) {
+                    let q = qkv.slice(s![rows.clone(), c..c + dh]);
+                    let k = qkv.slice(s![rows.clone(), hidden + c..hidden + c + dh]);
+                    let v = qkv.slice(s![rows.clone(), 2 * hidden + c..2 * hidden + c + dh]);
+                    matmul_into(q, k.t(), scores.view_mut());
+                    for mut row in scores.rows_mut() {
+                        let max = row.fold(f32::NEG_INFINITY, |m, v| m.max(*v));
+                        row.mapv_inplace(|v| ((v - max) * scale).exp());
+                        let sum = row.sum();
+                        row /= sum;
+                    }
+                    matmul_into(scores.view(), v, ctx.slice_mut(s![rows.clone(), c..c + dh]));
                 }
-                ctx.slice_mut(cols).assign(&scores.dot(&v.slice(cols)));
             }
-            let mut a = l.attn_out.forward(&ctx) + &x;
+            l.attn_out.forward_into(ctx.view(), &mut a);
+            a += &x;
             l.attn_norm.apply(&mut a);
-            let mut up = l.up.forward(&a);
+            l.up.forward_into(a.view(), &mut up);
             up.mapv_inplace(gelu);
-            x = l.down.forward(&up) + &a;
+            l.down.forward_into(up.view(), &mut x);
+            x += &a;
             l.out_norm.apply(&mut x);
         }
-        let cls = x.index_axis(Axis(0), 0);
-        let norm = cls.dot(&cls).sqrt().max(f32::MIN_POSITIVE);
-        cls.iter().map(|v| v / norm).collect()
+        starts
+            .iter()
+            .map(|&r0| {
+                let cls = x.row(r0);
+                let norm = cls.dot(&cls).sqrt().max(f32::MIN_POSITIVE);
+                cls.iter().map(|v| v / norm).collect()
+            })
+            .collect()
     }
 }
 
@@ -166,16 +207,28 @@ impl Embedder for Bert {
         &self.id
     }
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        texts
-            .iter()
-            .map(|t| {
-                let enc = self
-                    .tokenizer
-                    .encode(t.as_str(), true)
-                    .map_err(|e| format!("tokenizing: {e}"))?;
-                Ok(self.forward(enc.get_ids()))
-            })
-            .collect()
+        let mut out = Vec::with_capacity(texts.len());
+        let mut batch: Vec<Vec<u32>> = Vec::new();
+        let mut tokens = 0;
+        for t in texts {
+            let ids = self
+                .tokenizer
+                .encode(t.as_str(), true)
+                .map_err(|e| format!("tokenizing: {e}"))?
+                .get_ids()
+                .to_vec();
+            if !batch.is_empty() && tokens + ids.len() > MAX_BATCH_TOKENS {
+                out.extend(self.forward(&batch));
+                batch.clear();
+                tokens = 0;
+            }
+            tokens += ids.len();
+            batch.push(ids);
+        }
+        if !batch.is_empty() {
+            out.extend(self.forward(&batch));
+        }
+        Ok(out)
     }
     fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
         Ok(self
@@ -255,9 +308,15 @@ fn load_weights(dir: &Path, c: &Config) -> Result<Weights> {
         .map(|i| {
             let p = format!("encoder.layer.{i}");
             Ok(Layer {
-                query: linear(&format!("{p}.attention.self.query"))?,
-                key: linear(&format!("{p}.attention.self.key"))?,
-                value: linear(&format!("{p}.attention.self.value"))?,
+                qkv: {
+                    let [q, k, v] = ["query", "key", "value"]
+                        .map(|n| linear(&format!("{p}.attention.self.{n}")));
+                    let (q, k, v) = (q?, k?, v?);
+                    Linear {
+                        w: concatenate(Axis(1), &[q.w.view(), k.w.view(), v.w.view()])?,
+                        b: concatenate(Axis(0), &[q.b.view(), k.b.view(), v.b.view()])?,
+                    }
+                },
                 attn_out: linear(&format!("{p}.attention.output.dense"))?,
                 attn_norm: norm(&format!("{p}.attention.output.LayerNorm"))?,
                 up: linear(&format!("{p}.intermediate.dense"))?,
