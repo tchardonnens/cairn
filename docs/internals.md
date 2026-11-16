@@ -71,7 +71,7 @@ Set with `CAIRN_EMBED`:
 
 | Provider | Setting | Notes |
 |---|---|---|
-| **local** (default) | `CAIRN_EMBED_MODEL` = Hugging Face repo or local folder, default `minishlab/potion-retrieval-32M` | In-process. Downloaded once to `~/.local/share/cairn/models/` on first use. The default is a [Model2Vec](https://github.com/MinishLab/model2vec) static model, well under a millisecond per text; `minishlab/potion-base-8M` is smaller (256-dim). `BAAI/bge-small-en-v1.5` (opt-in, 133 MB) is a BERT encoder that finds more paraphrased matches, at about 17 ms per query on an Apple M1. cairn adds its query instruction for you. |
+| **local** (default) | `CAIRN_EMBED_MODEL` = Hugging Face repo or local folder, default `minishlab/potion-retrieval-32M` | In-process. Downloaded once to `~/.local/share/cairn/models/` on first use. The default is a [Model2Vec](https://github.com/MinishLab/model2vec) static model, well under a millisecond per text; `minishlab/potion-base-8M` is smaller (256-dim). `BAAI/bge-small-en-v1.5` (opt-in, 133 MB) is a BERT encoder that finds more paraphrased matches. On an Apple M1 a query takes about 6 ms through Accelerate; other systems use a portable matrix multiply (about 17 ms on the same machine). cairn adds its query instruction for you, and remembers the vectors of the last 256 queries. |
 | **http** | `CAIRN_EMBED_URL`, `CAIRN_EMBED_MODEL`, `CAIRN_EMBED_API_KEY` | Any OpenAI-compatible `/v1/embeddings`: Mistral (`https://api.mistral.ai/v1/embeddings`, `mistral-embed`), OpenAI, Ollama. Better quality, but a network round trip on every query. |
 | **hash** | | Feature-hashed words and trigrams. Lexical, not semantic; for tests and air-gapped use. |
 | **off** | | No vectors. Exact, keyword and metadata search still work. |
