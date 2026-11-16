@@ -3,6 +3,12 @@
 //! went on to write to (remember/supersede). Those writes are the ground truth for "what
 //! this task needed"; only entities that already existed at recall time count.
 //!
+//! By default a recall's ground truth is the writes made before the session's next recall
+//! (`REPLAY_GOLD=session` uses every later write in the session, which charges a recall for
+//! entities that later, unrelated work touched). With `REPLAY_RANK`, each needed entity is
+//! put in one bucket: in the top 25, found but ranked below 25, missed by search but a 1-
+//! or 2-hop neighbor of a top-25 result, or not reached at all.
+//!
 //! Run: cargo run --release --example replay -- [graph.db] [sessions dir]
 //! Defaults: $CAIRN_DB and ~/.codex/sessions. Embeddings follow CAIRN_EMBED (default local).
 
@@ -65,7 +71,11 @@ fn written(name: &str, args: &Value, fact_node: &HashMap<i64, String>) -> Vec<St
     out
 }
 
-fn session_recalls(path: &Path, fact_node: &HashMap<i64, String>) -> Vec<Recall> {
+fn session_recalls(
+    path: &Path,
+    fact_node: &HashMap<i64, String>,
+    whole_session: bool,
+) -> Vec<Recall> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return vec![];
     };
@@ -92,7 +102,8 @@ fn session_recalls(path: &Path, fact_node: &HashMap<i64, String>) -> Vec<Recall>
             });
         } else {
             let ents = written(name, &args, fact_node);
-            for r in recalls.iter_mut() {
+            let n = if whole_session { recalls.len() } else { 1 };
+            for r in recalls.iter_mut().rev().take(n) {
                 r.gold.extend(ents.iter().cloned());
             }
         }
@@ -107,6 +118,28 @@ fn shown(out: &str) -> BTreeSet<String> {
         .step_by(2)
         .map(str::to_string)
         .collect()
+}
+
+/// Entities one relation away from any of `ids`, excluding `ids` themselves.
+fn neighbors<'a>(store: &Store, ids: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
+    let ids: BTreeSet<&str> = ids.collect();
+    let mut stmt = store
+        .conn
+        .prepare_cached(
+            "SELECT dst FROM edges WHERE src = ?1 AND valid_to IS NULL
+             UNION SELECT src FROM edges WHERE dst = ?1 AND valid_to IS NULL",
+        )
+        .unwrap();
+    let mut out = BTreeSet::new();
+    for id in &ids {
+        for n in stmt.query_map([id], |r| r.get::<_, String>(0)).unwrap() {
+            let n = n.unwrap();
+            if !ids.contains(n.as_str()) {
+                out.insert(n);
+            }
+        }
+    }
+    out
 }
 
 fn main() {
@@ -159,10 +192,14 @@ fn main() {
     let (mut skipped_since, mut skipped_no_gold) = (0, 0);
     const KS: [usize; 5] = [1, 3, 6, 12, 25];
     let rank_only = std::env::var_os("REPLAY_RANK").is_some();
+    let whole_session = std::env::var("REPLAY_GOLD").is_ok_and(|v| v == "session");
+    // Needed entities per bucket: top 25, ranked out, 1 hop, 2 hops, unreached.
+    const BUCKETS: [&str; 5] = ["top 25", "ranked out", "1 hop", "2 hops", "unreached"];
+    let mut buckets = [0usize; 5];
     let text_only = std::env::var_os("REPLAY_TEXT").is_some();
     let (mut ranked, mut gold_total, mut at_k, mut mrr) = (0usize, 0usize, [0usize; 5], 0.0f64);
     for f in &files {
-        for r in session_recalls(f, &fact_node) {
+        for r in session_recalls(f, &fact_node, whole_session) {
             if r.t < first_fact {
                 continue;
             }
@@ -220,18 +257,41 @@ fn main() {
                         }
                     }
                 }
-                if std::env::var_os("REPLAY_SHOW_MISSES").is_some() {
-                    let got: BTreeSet<&String> = hits.seeds.iter().map(|(id, _)| id).collect();
-                    let miss: Vec<&String> = gold.iter().filter(|g| !got.contains(g)).collect();
-                    if !miss.is_empty() {
-                        println!(
-                            "MISS q={q:?} filter={} -> {miss:?}",
-                            r.args
-                                .get("filter")
-                                .map(|f| f.to_string())
-                                .unwrap_or_default()
-                        );
+                let got: BTreeSet<&String> = hits.seeds.iter().map(|(id, _)| id).collect();
+                let hop1 = neighbors(&store, got.iter().map(|s| s.as_str()));
+                let hop2 = neighbors(&store, hop1.iter().map(String::as_str));
+                let mut miss = Vec::new();
+                for g in &gold {
+                    let b = if got.contains(g) {
+                        0
+                    } else if hits.via.contains_key(g) {
+                        1
+                    } else if hop1.contains(g) {
+                        2
+                    } else if hop2.contains(g) {
+                        3
+                    } else {
+                        4
+                    };
+                    buckets[b] += 1;
+                    if b > 0 {
+                        let via = hits.via.get(g).map(|v| v.join("+")).unwrap_or_default();
+                        miss.push(format!(
+                            "{g} [{}{}{via}]",
+                            BUCKETS[b],
+                            if via.is_empty() { "" } else { ", via " }
+                        ));
                     }
+                }
+                if std::env::var_os("REPLAY_SHOW_MISSES").is_some() && !miss.is_empty() {
+                    println!(
+                        "MISS q={q:?} filter={} -> {}",
+                        r.args
+                            .get("filter")
+                            .map(|f| f.to_string())
+                            .unwrap_or_default(),
+                        miss.join(", ")
+                    );
                 }
                 if let Some(i) = hits.seeds.iter().position(|(id, _)| gold.contains(id)) {
                     mrr += 1.0 / (i + 1) as f64;
@@ -263,8 +323,13 @@ fn main() {
         }
     }
     println!(
-        "{} session files; skipped {skipped_since} recalls with `since`, {skipped_no_gold} with no pre-existing written entity",
-        files.len()
+        "{} session files; gold = writes {}; skipped {skipped_since} recalls with `since`, {skipped_no_gold} with no pre-existing written entity",
+        files.len(),
+        if whole_session {
+            "for the rest of the session"
+        } else {
+            "before the next recall"
+        }
     );
     if rank_only {
         let r: Vec<String> = KS
@@ -277,6 +342,12 @@ fn main() {
             r.join("  "),
             mrr / ranked.max(1) as f64
         );
+        let b: Vec<String> = BUCKETS
+            .iter()
+            .zip(buckets)
+            .map(|(name, n)| format!("{name} {:.1}%", 100.0 * n as f64 / gold_total.max(1) as f64))
+            .collect();
+        println!("needed entities: {}", b.join("  "));
         return;
     }
     println!("mode      cases  hit@any  entity recall  avg tokens");
