@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use std::cell::RefCell;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
 pub struct Store {
@@ -147,6 +147,62 @@ impl Store {
             vindex: RefCell::new(None),
             notify: None,
         }
+    }
+
+    /// An in-memory copy of the graph at `src` as it stood at unix time `t`: entities and
+    /// facts recorded before `t`, with facts retired after `t` live again. For replay evals;
+    /// forgotten rows are gone for good and access counts start at zero.
+    pub fn as_of(src: &Path, t: i64, root: PathBuf) -> Result<Self> {
+        let conn = crate::db::open_in_memory()?;
+        conn.execute("ATTACH DATABASE ?1 AS src", [src.to_string_lossy()])?;
+        let tx = crate::db::write_tx(&conn)?;
+        conn.execute(
+            "INSERT INTO nodes(rowid, id, name, type, summary, created_at, updated_at, pinned)
+             SELECT rowid, id, name, type, summary, created_at, updated_at, pinned FROM src.nodes n
+             WHERE n.created_at < ?1
+                OR EXISTS (SELECT 1 FROM src.observations o WHERE o.node_id = n.id AND o.created_at < ?1)",
+            [t],
+        )?;
+        conn.execute_batch(
+            "INSERT INTO aliases SELECT a.alias, a.node_id FROM src.aliases a
+             WHERE a.node_id IN (SELECT id FROM main.nodes);",
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO observations(id, node_id, text, norm, source, source_path, created_at)
+             SELECT id, node_id, text, norm, source, source_path, created_at FROM src.observations
+             WHERE created_at < ?1 AND (valid_to IS NULL OR valid_to > ?1)
+               AND node_id IN (SELECT id FROM main.nodes)",
+            [t],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO edges(id, src, rel, dst, source, source_path, created_at)
+             SELECT id, src, rel, dst, source, source_path, created_at FROM src.edges
+             WHERE created_at < ?1 AND (valid_to IS NULL OR valid_to > ?1)
+               AND src IN (SELECT id FROM main.nodes) AND dst IN (SELECT id FROM main.nodes)",
+            [t],
+        )?;
+        tx.commit()?;
+        conn.execute_batch("DETACH DATABASE src")?;
+        let store = Self::new(conn, root);
+        let tx = crate::db::write_tx(&store.conn)?;
+        let ids: Vec<String> = store
+            .conn
+            .prepare("SELECT id FROM nodes")?
+            .query_map([], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        for id in ids {
+            store.reindex_node(&id)?;
+        }
+        let facts: Vec<(i64, String)> = store
+            .conn
+            .prepare("SELECT id, text FROM observations")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        for (id, text) in facts {
+            store.set_text(id * 2 + 1, Some(&text))?;
+        }
+        tx.commit()?;
+        Ok(store)
     }
 
     pub fn with_embedder(mut self, embed: EmbedHandle) -> Self {

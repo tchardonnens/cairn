@@ -459,3 +459,44 @@ fn tidy_merges_pr_twins_and_drops_empty_entities() {
     assert_eq!(ty, "service");
     assert!(s.resolve("junk").unwrap().is_none());
 }
+
+#[test]
+fn as_of_rebuilds_the_graph_at_a_past_moment() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("g.db");
+    let mut s = Store::new(db::open(&path).unwrap(), PathBuf::from("/repo"));
+    seed(&mut s);
+    let t = cairn::util::now();
+    // Shift history: the seed happened 100s ago, then one fact was replaced and an entity added.
+    s.conn
+        .execute_batch("UPDATE nodes SET created_at = created_at - 100; UPDATE observations SET created_at = created_at - 100; UPDATE edges SET created_at = created_at - 100;")
+        .unwrap();
+    let old: i64 = s
+        .conn
+        .query_row(
+            "SELECT id FROM observations WHERE text LIKE 'Rate limited%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    s.supersede_observation(
+        old,
+        Some("Rate limited to 5 login attempts per minute per IP"),
+        None,
+    )
+    .unwrap();
+    remember(
+        &mut s,
+        json!({"entities": [{"id": "svc:later", "name": "Later"}]}),
+    );
+    drop(s);
+
+    let past = Store::as_of(&path, t - 10, PathBuf::from("/repo")).unwrap();
+    let out = past
+        .recall("login attempts", RecallOpts::default())
+        .unwrap();
+    assert!(out.contains("20 login attempts"), "{out}");
+    assert!(!out.contains("5 login attempts per"), "{out}");
+    assert_eq!(past.resolve("svc:later").unwrap(), None);
+    assert_eq!(past.resolve("auth").unwrap().as_deref(), Some("svc:auth"));
+}
