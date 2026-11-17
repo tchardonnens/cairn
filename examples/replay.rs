@@ -297,7 +297,21 @@ fn main() {
                         miss.join(", ")
                     );
                 }
-                if let Some(i) = hits.seeds.iter().position(|(id, _)| gold.contains(id)) {
+                let first = hits.seeds.iter().position(|(id, _)| gold.contains(id));
+                if std::env::var_os("REPLAY_SHOW_TOP").is_some() && first.is_none_or(|i| i >= 6) {
+                    let top: Vec<String> = hits
+                        .seeds
+                        .iter()
+                        .take(6)
+                        .map(|(id, s)| {
+                            let via = hits.via.get(id).map(|v| v.join("+")).unwrap_or_default();
+                            format!("{id} {s:.3} [{via}]")
+                        })
+                        .collect();
+                    let at = first.map_or("not in top 25".into(), |i| format!("rank {}", i + 1));
+                    println!("TOP q={q:?} gold {gold:?} {at}\n    {}", top.join("\n    "));
+                }
+                if let Some(i) = first {
                     mrr += 1.0 / (i + 1) as f64;
                 }
                 continue;

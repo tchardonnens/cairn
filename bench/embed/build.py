@@ -18,6 +18,13 @@ def line(sec,name,args):
     ts=(t0+datetime.timedelta(seconds=sec)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
     return json.dumps({"timestamp":ts,"payload":{"type":"function_call","name":name,"namespace":"mcp__cairn","arguments":json.dumps(args)}})
 groups={}
+try:
+    from heldout import HELDOUT
+except ImportError:
+    HELDOUT=[]
+for q,t,k in HELDOUT:
+    g="heldout-"+("lexical" if k=="lexical" else ("partial" if words(q)&E[t] else "none"))
+    groups.setdefault(g,[]).append((q,t))
 for q,t,k in QUERIES:
     g="lexical" if k=="lexical" else ("partial" if words(q)&E[t] else "none")
     groups.setdefault(g,[]).append((q,t))
