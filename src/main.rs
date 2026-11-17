@@ -44,7 +44,7 @@ ENV:
   CAIRN_BRIEF         SessionStart injection: off (default), stale, full
   CAIRN_BRIEF_TOKENS  Brief budget when CAIRN_BRIEF=full
   CAIRN_EMBED         Embeddings: local (default), http, hash, off
-  CAIRN_EMBED_MODEL   Model2Vec repo/folder (local) or model name (http)
+  CAIRN_EMBED_MODEL   Hugging Face repo or folder (local, default BAAI/bge-small-en-v1.5) or model name (http)
   CAIRN_EMBED_URL     OpenAI-compatible embeddings endpoint (http)
   CAIRN_EMBED_API_KEY Bearer token for the endpoint (http)
   CAIRN_MIN_SIM       Minimum cosine similarity for semantic hits (default 0.3)

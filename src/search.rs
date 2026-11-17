@@ -867,6 +867,7 @@ pub fn search(store: &Store, query: &str, o: &SearchOpts) -> Result<Hits> {
     }
 
     // Keyword with typo correction.
+    let mut or_fallback = None;
     if matches!(o.mode, Mode::Hybrid | Mode::Keyword) && !lookup_only {
         let mut toks = terms(query);
         let last = toks.len().saturating_sub(1);
@@ -889,13 +890,13 @@ pub fn search(store: &Store, query: &str, o: &SearchOpts) -> Result<Hits> {
             let n_all = f.add(&all, W_KEYWORD_ALL, "keyword")?;
             if quoted.len() > 1 && n_all < o.limit {
                 let selective = selective_terms(store, &quoted)?;
-                let any = keyword_hits(store, &selective.join(" OR "), cap)?;
-                f.add(&any, W_KEYWORD_ANY, "keyword")?;
+                or_fallback = Some(keyword_hits(store, &selective.join(" OR "), cap)?);
             }
         }
     }
 
     // Semantic.
+    let mut n_semantic = 0;
     if let Some(embedding) = embedding {
         // When the filter can't be checked inside the vector scan, over-fetch and let fusion filter.
         let k = if allowed.as_ref().is_some_and(|a| !a.exact_without_db()) {
@@ -911,7 +912,7 @@ pub fn search(store: &Store, query: &str, o: &SearchOpts) -> Result<Hits> {
         };
         match hits {
             Ok(rows) => {
-                f.add(&rows, W_SEMANTIC, "semantic")?;
+                n_semantic = f.add(&rows, W_SEMANTIC, "semantic")?;
             }
             Err(why) => {
                 if o.mode == Mode::Semantic {
@@ -928,6 +929,15 @@ pub fn search(store: &Store, query: &str, o: &SearchOpts) -> Result<Hits> {
                 }
             }
         }
+    }
+
+    // Matching any one query word is a safety net for when meaning can't fill the results.
+    // When the semantic channel fills them, one-stray-word matches only push its hits down
+    // (bench/embed, bge-small: queries sharing no words with their fact, R@6 73% -> 87%).
+    if n_semantic < o.limit
+        && let Some(any) = or_fallback
+    {
+        f.add(&any, W_KEYWORD_ANY, "keyword")?;
     }
 
     let mut seeds: Vec<(String, f64)> = f.score.into_iter().collect();

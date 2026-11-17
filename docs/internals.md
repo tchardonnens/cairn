@@ -24,7 +24,7 @@ Release build, Linux container (`cargo run --release --example bench -- <entitie
 
 ¹ Worst case on purpose: synthetic text from a 32-word vocabulary, so every term matches ~15% of entries. Real graphs have far more distinctive terms.
 
-The semantic numbers above use a hash embedder as a stand-in, because the build sandbox couldn't download models. They cover the vector index search, which is the per-query cost that scales with graph size. Model2Vec encoding of the short query is a token lookup plus a mean, and adds little on top, but it wasn't measured here.
+The semantic numbers above use a hash embedder as a stand-in, because the build sandbox couldn't download models. They cover the vector index search, which is the per-query cost that scales with graph size. Encoding the query adds to this: about 6 ms with the default `bge-small-en-v1.5` on an Apple M1 (about 17 ms without Accelerate), overlapped with the keyword and exact channels; well under a millisecond with a Model2Vec model. `cargo run --release --example embed_latency` measures it.
 
 ## Search
 
@@ -71,7 +71,7 @@ Set with `CAIRN_EMBED`:
 
 | Provider | Setting | Notes |
 |---|---|---|
-| **local** (default) | `CAIRN_EMBED_MODEL` = Hugging Face repo or local folder, default `minishlab/potion-retrieval-32M` | In-process. Downloaded once to `~/.local/share/cairn/models/` on first use. The default is a [Model2Vec](https://github.com/MinishLab/model2vec) static model, well under a millisecond per text; `minishlab/potion-base-8M` is smaller (256-dim). `BAAI/bge-small-en-v1.5` (opt-in, 133 MB) is a BERT encoder that finds more paraphrased matches. On an Apple M1 a query takes about 6 ms through Accelerate; other systems use a portable matrix multiply (about 17 ms on the same machine). cairn adds its query instruction for you, and remembers the vectors of the last 256 queries. |
+| **local** (default) | `CAIRN_EMBED_MODEL` = Hugging Face repo or local folder, default `BAAI/bge-small-en-v1.5` | In-process. Downloaded once to `~/.local/share/cairn/models/` on first use. The default, `BAAI/bge-small-en-v1.5` (133 MB), is a BERT encoder. [Model2Vec](https://github.com/MinishLab/model2vec) static models such as `minishlab/potion-retrieval-32M` are well under a millisecond per text but miss more paraphrased queries; `minishlab/potion-base-8M` is smaller (256-dim). On an Apple M1 a query takes about 6 ms through Accelerate; other systems use a portable matrix multiply (about 17 ms on the same machine). cairn adds its query instruction for you, and remembers the vectors of the last 256 queries. |
 | **http** | `CAIRN_EMBED_URL`, `CAIRN_EMBED_MODEL`, `CAIRN_EMBED_API_KEY` | Any OpenAI-compatible `/v1/embeddings`: Mistral (`https://api.mistral.ai/v1/embeddings`, `mistral-embed`), OpenAI, Ollama. Better quality, but a network round trip on every query. |
 | **hash** | | Feature-hashed words and trigrams. Lexical, not semantic; for tests and air-gapped use. |
 | **off** | | No vectors. Exact, keyword and metadata search still work. |

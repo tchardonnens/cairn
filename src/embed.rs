@@ -1,10 +1,10 @@
 //! Text embeddings for semantic search.
 //!
 //! Providers, chosen with `CAIRN_EMBED`:
-//! - `local` (default): Model2Vec static embeddings, in-process, well under a millisecond
-//!   per text; or a BERT encoder such as `BAAI/bge-small-en-v1.5` ([`crate::bert`]),
-//!   picked by the model's config.json. `CAIRN_EMBED_MODEL` is a Hugging Face repo or local folder
-//!   (default `minishlab/potion-retrieval-32M`); downloaded once by [`crate::hub`].
+//! - `local` (default): an in-process model, picked by its config.json: a BERT encoder
+//!   ([`crate::bert`], default `BAAI/bge-small-en-v1.5`, a few ms per query) or Model2Vec
+//!   static embeddings (well under a millisecond, weaker on paraphrases).
+//!   `CAIRN_EMBED_MODEL` is a Hugging Face repo or local folder, downloaded once by [`crate::hub`].
 //! - `http`: any OpenAI-compatible `/v1/embeddings` endpoint (Mistral, OpenAI, Ollama…)
 //!   via `CAIRN_EMBED_URL`, `CAIRN_EMBED_MODEL`, `CAIRN_EMBED_API_KEY`. Adds a network
 //!   round trip to every query.
@@ -23,7 +23,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-pub const DEFAULT_LOCAL_MODEL: &str = "minishlab/potion-retrieval-32M";
+pub const DEFAULT_LOCAL_MODEL: &str = "BAAI/bge-small-en-v1.5";
 
 pub trait Embedder: Send + Sync {
     /// Identity of the model; changing it re-embeds everything.
