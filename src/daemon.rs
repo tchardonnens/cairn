@@ -83,33 +83,169 @@ pub fn connect() -> Option<UnixStream> {
     None
 }
 
-/// Relay stdio to the daemon until either side closes.
-pub fn relay(sock: UnixStream) -> std::io::Result<()> {
-    let mut up = sock.try_clone()?;
-    writeln!(up, "{}", hello())?;
-    std::thread::spawn(move || {
-        let _ = pump(&mut std::io::stdin().lock(), &mut up);
-        let _ = up.shutdown(std::net::Shutdown::Write);
-    });
-    let mut down = sock;
-    pump(&mut down, &mut std::io::stdout().lock())
+/// Id the relay gives the `initialize` it replays to a new daemon; its response is dropped.
+const REPLAY_ID: &str = "cairn-relay-replay";
+
+/// What the relay keeps to survive a daemon restart.
+#[derive(Default)]
+struct Link {
+    sock: Option<UnixStream>,
+    /// Bumped on every connection, so a stale reader can tell it was replaced.
+    generation: u64,
+    stdin_open: bool,
+    /// The client's `initialize` and `notifications/initialized`, replayed to a new daemon.
+    handshake: Vec<Value>,
+    /// Requests sent but not answered yet, by serialized id: resent after a reconnect.
+    pending: HashMap<String, Vec<u8>>,
 }
 
-/// Copy until EOF with plain reads and writes. On Linux, `io::copy` between a pipe and a
-/// Unix socket uses splice, and the relay then stalled with a request never reaching the
-/// daemon (tests/mcp.rs `sessions_share_one_daemon` hung in most runs on Linux).
-fn pump(r: &mut impl std::io::Read, w: &mut impl Write) -> std::io::Result<()> {
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = match r.read(&mut buf) {
-            Ok(0) => return Ok(()),
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        w.write_all(&buf[..n])?;
-        w.flush()?;
+type LinkRef = Arc<(Mutex<Link>, std::sync::Condvar)>;
+
+/// Relay stdio to the daemon. When the daemon goes away (rebuilt binary, socket moved,
+/// killed) the relay starts or finds a new one, replays the handshake and resends unanswered
+/// requests, so the host's session keeps working instead of failing with "Transport closed".
+pub fn relay(sock: UnixStream) -> std::io::Result<()> {
+    let shared: LinkRef = Arc::default();
+    {
+        let mut link = shared.0.lock().unwrap();
+        link.stdin_open = true;
+        attach(&shared, &mut link, sock)?;
     }
+    let s = shared.clone();
+    std::thread::spawn(move || {
+        let _ = forward_stdin(&s);
+        let mut link = s.0.lock().unwrap();
+        link.stdin_open = false;
+        if let Some(sock) = &link.sock {
+            let _ = sock.shutdown(std::net::Shutdown::Write);
+        }
+        s.1.notify_all();
+    });
+    // Done once the client closed stdin and the daemon finished answering (or is gone).
+    let (lock, cv) = &*shared;
+    let mut link = lock.lock().unwrap();
+    while link.stdin_open || link.sock.is_some() {
+        link = cv.wait(link).unwrap();
+    }
+    Ok(())
+}
+
+fn forward_stdin(shared: &LinkRef) -> std::io::Result<()> {
+    let mut input = BufReader::new(std::io::stdin().lock());
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if input.read_until(b'\n', &mut line)? == 0 {
+            return Ok(());
+        }
+        if !line.ends_with(b"\n") {
+            line.push(b'\n');
+        }
+        let msg: Value = serde_json::from_slice(&line).unwrap_or(Value::Null);
+        let method = msg.get("method").and_then(Value::as_str);
+        let mut link = shared.0.lock().unwrap();
+        if matches!(method, Some("initialize" | "notifications/initialized")) {
+            link.handshake.push(msg.clone());
+        }
+        let is_request = method.is_some() && msg.get("id").is_some();
+        if is_request {
+            link.pending.insert(msg["id"].to_string(), line.clone());
+        }
+        let sent = match link.sock.as_mut() {
+            Some(s) => s.write_all(&line).and_then(|_| s.flush()).is_ok(),
+            None => false,
+        };
+        if !sent {
+            // Reconnecting resends pending requests, this one included.
+            reconnect(shared, &mut link);
+            if !is_request && let Some(s) = link.sock.as_mut() {
+                let _ = s.write_all(&line);
+            }
+        }
+    }
+}
+
+/// Use `sock` as the daemon connection: say hello, replay the handshake and pending
+/// requests, and start copying its output to stdout.
+fn attach(shared: &LinkRef, link: &mut Link, sock: UnixStream) -> std::io::Result<()> {
+    let mut up = sock.try_clone()?;
+    writeln!(up, "{}", hello())?;
+    for m in &link.handshake {
+        let mut m = m.clone();
+        if m.get("id").is_some() {
+            m["id"] = json!(REPLAY_ID);
+        }
+        writeln!(up, "{m}")?;
+    }
+    for line in link.pending.values() {
+        up.write_all(line)?;
+    }
+    up.flush()?;
+    link.generation += 1;
+    let generation = link.generation;
+    let down = sock.try_clone()?;
+    link.sock = Some(sock);
+    let shared = shared.clone();
+    std::thread::spawn(move || forward_daemon(&shared, down, generation));
+    Ok(())
+}
+
+/// Copy daemon output to stdout until it closes, then reconnect if the session is still open.
+fn forward_daemon(shared: &LinkRef, sock: UnixStream, generation: u64) {
+    let mut input = BufReader::new(sock);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match input.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let msg: Value = serde_json::from_slice(&line).unwrap_or(Value::Null);
+        if msg.get("id") == Some(&json!(REPLAY_ID)) {
+            continue;
+        }
+        if msg.get("method").is_none()
+            && let Some(id) = msg.get("id")
+        {
+            shared.0.lock().unwrap().pending.remove(&id.to_string());
+        }
+        let mut out = std::io::stdout().lock();
+        if out.write_all(&line).and_then(|_| out.flush()).is_err() {
+            break; // host gone
+        }
+    }
+    let mut link = shared.0.lock().unwrap();
+    if link.generation != generation {
+        return; // already replaced
+    }
+    link.sock = None;
+    // Only an open session with requests waiting needs a daemon now; otherwise the
+    // next request reconnects.
+    if link.stdin_open && !link.pending.is_empty() {
+        crate::log(format_args!("daemon connection lost; reconnecting"));
+        reconnect(shared, &mut link);
+    }
+    shared.1.notify_all();
+}
+
+/// Connect to a (possibly new) daemon. If none can be reached, fail pending requests so
+/// the host gets an error instead of waiting forever.
+fn reconnect(shared: &LinkRef, link: &mut Link) {
+    link.sock = None;
+    if let Some(sock) = connect()
+        && attach(shared, link, sock).is_ok()
+    {
+        return;
+    }
+    link.sock = None;
+    crate::log(format_args!("daemon unreachable"));
+    let mut out = std::io::stdout().lock();
+    for (id, _) in link.pending.drain() {
+        let id: Value = serde_json::from_str(&id).unwrap_or(Value::Null);
+        let err = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "cairn daemon unreachable"}});
+        let _ = writeln!(out, "{err}");
+    }
+    let _ = out.flush();
 }
 
 /// Background work (embedding, backups) runs once per graph, not once per client.

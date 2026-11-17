@@ -479,3 +479,50 @@ fn sessions_share_one_daemon() {
     assert_eq!(st["graphs"][0]["name"], "g", "{st}");
     assert!(st["graphs"][0]["bytes"].as_u64().unwrap() > 0, "{st}");
 }
+
+#[test]
+fn session_survives_daemon_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cairn"));
+    cmd.env("XDG_CONFIG_HOME", "/nonexistent-cairn-test-config")
+        .env("XDG_DATA_HOME", tmp.path())
+        .env_remove("CAIRN_DAEMON")
+        .env("CAIRN_MENUBAR", "0")
+        .env("CAIRN_DB", tmp.path().join("g.db"));
+    let mut c = Client::spawn(cmd);
+    let init = c.request(
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}),
+    );
+    assert!(init["result"].is_object(), "{init}");
+    c.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let (msg, err) = c.call(
+        "remember",
+        json!({"observations": [{"entity": "svc:auth", "text": "Tokens are JWTs"}]}),
+    );
+    assert!(!err, "{msg}");
+    // Kill the daemon, as a rebuild or a moved socket does.
+    let status = std::fs::read_dir(tmp.path().join("cairn"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .find(|e| e.file_name().to_string_lossy().ends_with(".sock"))
+        .unwrap()
+        .path()
+        .with_extension("json");
+    let mut pid = None;
+    for _ in 0..80 {
+        pid = std::fs::read_to_string(&status)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v["pid"].as_u64());
+        if pid.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let pid = pid.expect("daemon status file");
+    assert!(Command::new("kill").arg(pid.to_string()).status().unwrap().success());
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let (out, err) = c.call("recall", json!({"query": "jwt"}));
+    assert!(!err && out.contains("Tokens are JWTs"), "{out}");
+}
