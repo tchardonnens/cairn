@@ -28,6 +28,9 @@ USAGE:
   cairn hook session-start      Claude Code SessionStart hook (reads JSON on stdin)
   cairn hook stop               Claude Code Stop hook (active with CAIRN_NUDGE=1)
   cairn hook post-tool-use      Records pull requests the agent acts on (reads JSON on stdin)
+  cairn backfill <cmd>          Re-embed the graph with another model while the old vectors serve:
+                                enqueue <NAME> <MODEL> | batch <NAME> <MODEL> <AFTER> <LIMIT> |
+                                status <NAME> | fail <NAME> <ERROR> | cutover <NAME>  (JSON out)
   cairn backup                  Snapshot this project's graph now
   cairn backup list             Snapshots of this project's graph, newest first
   cairn backup restore <FILE|latest>  Restore a snapshot (the current graph is snapshotted first)
@@ -276,6 +279,7 @@ fn run() -> db::Result<ExitCode> {
                 (false, true) => println!("Applied {} changes.", log.len()),
             }
         }
+        "backfill" => return backfill_command(rest),
         "backup" => return backup_command(rest),
         "export" => {
             let store = hooks::open_store(None)?;
@@ -366,6 +370,53 @@ fn flag_str(rest: &[String], name: &str) -> Option<String> {
         .position(|a| a == name)
         .and_then(|i| rest.get(i + 1))
         .cloned()
+}
+
+fn backfill_command(rest: &[String]) -> db::Result<ExitCode> {
+    use cairn::migrate;
+    let conn = db::open(&db::resolve_db_path(None))?;
+    let arg = |i: usize| {
+        rest.get(i)
+            .map(String::as_str)
+            .ok_or("missing argument, see `cairn help`")
+    };
+    // MODEL is a local model (repo or folder) by default, `http:<model>` for CAIRN_EMBED_URL.
+    let load = |m: &str| -> db::Result<std::sync::Arc<dyn embed::Embedder>> {
+        match m.strip_prefix("http:") {
+            Some(name) => Ok(std::sync::Arc::new(embed::Http::new(
+                std::env::var("CAIRN_EMBED_URL").map_err(|_| "http model needs CAIRN_EMBED_URL")?,
+                name.into(),
+                std::env::var("CAIRN_EMBED_API_KEY").ok(),
+            )?)),
+            None => embed::load_local(m),
+        }
+    };
+    let out = match arg(0)? {
+        "enqueue" => {
+            migrate::enqueue(&conn, arg(1)?, load(arg(2)?)?.id())?;
+            migrate::status(&conn, arg(1)?)?.into()
+        }
+        "status" => migrate::status(&conn, arg(1)?)?.into(),
+        "batch" => {
+            let after = arg(3)?.parse().map_err(|_| "AFTER is a rowid")?;
+            let limit = arg(4)?.parse().map_err(|_| "LIMIT is a number")?;
+            serde_json::to_value(migrate::batch(
+                &conn,
+                arg(1)?,
+                load(arg(2)?)?.as_ref(),
+                after,
+                limit,
+            )?)?
+        }
+        "fail" => {
+            migrate::mark_failed(&conn, arg(1)?, arg(2)?)?;
+            migrate::status(&conn, arg(1)?)?.into()
+        }
+        "cutover" => serde_json::json!({"requeued": migrate::cutover(&conn, arg(1)?)?}),
+        other => return Err(format!("unknown `cairn backfill {other}`").into()),
+    };
+    println!("{out}");
+    Ok(ExitCode::SUCCESS)
 }
 
 fn backup_command(rest: &[String]) -> db::Result<ExitCode> {

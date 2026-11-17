@@ -83,7 +83,7 @@ Nothing waits for the model:
 - The server loads it on a background thread. Until it's ready, hybrid search runs without the semantic channel, and semantic mode falls back to keyword search with a note.
 - Writes queue rows for embedding. A background worker embeds them in batches, and the running server picks up new vectors incrementally.
 - Facts are embedded with their entity's name ("Auth service: refresh tokens rotate on every use"), so a fact is understood in context.
-- Changing the model re-embeds everything automatically. `cairn reindex` does it eagerly.
+- Changing the model re-embeds everything automatically. `cairn reindex` does it eagerly. Search has no semantic channel until that finishes; to switch without that gap, run the backfill in `scripts/embed-backfill/worker.py` (Temporal), which embeds into a side table while the old vectors serve and swaps them in at cutover (`src/migrate.rs`, `cairn backfill`).
 
 ## Session-start brief
 

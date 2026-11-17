@@ -342,7 +342,7 @@ impl Store {
     }
 
     /// Rebuild the FTS row describing a node (id, name, type, summary, aliases).
-    fn reindex_node(&self, id: &str) -> Result<()> {
+    pub(crate) fn reindex_node(&self, id: &str) -> Result<()> {
         let (rowid, name, kind, summary): (i64, String, String, Option<String>) = self
             .conn
             .prepare_cached("SELECT rowid, name, type, summary FROM nodes WHERE id = ?1")?

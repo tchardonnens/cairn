@@ -227,7 +227,7 @@ type Loader = fn(&str) -> Result<Arc<dyn Embedder>>;
 /// is loaded as Model2Vec.
 const LOCAL_MODELS: &[(&str, Loader)] = &[("bert", |m| Ok(Arc::new(Bert::load(m)?)))];
 
-fn load_local(repo_or_path: &str) -> Result<Arc<dyn Embedder>> {
+pub fn load_local(repo_or_path: &str) -> Result<Arc<dyn Embedder>> {
     let dir = crate::hub::model_dir(repo_or_path)?;
     let config: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
@@ -398,7 +398,7 @@ pub fn ensure_model(conn: &Connection, e: &dyn Embedder) -> Result<()> {
 
 /// Text that represents a row semantically. Facts are prefixed with their entity's
 /// name so "rotates on every use" is embedded as being about the auth service.
-fn embed_text(conn: &Connection, rowid: i64) -> Result<Option<String>> {
+pub fn embed_text(conn: &Connection, rowid: i64) -> Result<Option<String>> {
     use rusqlite::OptionalExtension;
     if rowid % 2 == 0 {
         Ok(conn
