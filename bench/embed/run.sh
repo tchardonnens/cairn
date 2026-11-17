@@ -9,6 +9,8 @@ CFG=(
   potion32 "CAIRN_EMBED=local CAIRN_EMBED_MODEL=${0:A:h}/../../target/bench-models/potion-retrieval-32M"
   potion32b "CAIRN_EMBED=local CAIRN_EMBED_MODEL=${0:A:h}/../../target/bench-models/potion-base-32M"
   multi128 "CAIRN_EMBED=local CAIRN_EMBED_MODEL=${0:A:h}/../../target/bench-models/potion-multilingual-128M"
+  bge      "CAIRN_EMBED=local CAIRN_EMBED_MODEL=BAAI/bge-small-en-v1.5"
+  potionhub "CAIRN_EMBED=local"
   llama    "CAIRN_EMBED=http CAIRN_EMBED_URL=http://127.0.0.1:8099/v1/embeddings CAIRN_EMBED_MODEL=$LLAMA_MODEL"
   mistral  "CAIRN_EMBED=http CAIRN_EMBED_URL=https://api.mistral.ai/v1/embeddings CAIRN_EMBED_MODEL=mistral-embed CAIRN_EMBED_API_KEY=$(cat ${0:A:h}/mistral.key 2>/dev/null)"
 )
