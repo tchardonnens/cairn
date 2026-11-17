@@ -15,6 +15,20 @@ jobs:
         with:
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: bge-small-en-v1.5
+          key: bge-small-en-v1.5-5c38ec7c-config.json-tokenizer.json-model.safetensors
+      - name: Download bge-small-en-v1.5 for the parity test
+        shell: bash
+        run: |
+          mkdir -p bge-small-en-v1.5
+          for f in config.json tokenizer.json model.safetensors; do
+            [ -f "bge-small-en-v1.5/$f" ] || curl -fsSL -o "bge-small-en-v1.5/$f" \
+              "https://huggingface.co/BAAI/bge-small-en-v1.5/resolve/5c38ec7c405ec4b44b94cc5a9bb96e735b38267a/$f"
+          done
       - run: cargo fmt --check
       - run: cargo test --locked
+        env:
+          CAIRN_TEST_BGE_DIR: ${{ github.workspace }}/bge-small-en-v1.5
       - run: sh -n scripts/cairn

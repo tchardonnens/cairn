@@ -2,8 +2,9 @@
 //!
 //! Providers, chosen with `CAIRN_EMBED`:
 //! - `local` (default): Model2Vec static embeddings, in-process, well under a millisecond
-//!   per text. `CAIRN_EMBED_MODEL` is a Hugging Face repo or local folder
-//!   (default `minishlab/potion-retrieval-32M`); downloaded once to the HF cache.
+//!   per text; or a BERT encoder such as `BAAI/bge-small-en-v1.5` ([`crate::bert`]),
+//!   picked by the model's config.json. `CAIRN_EMBED_MODEL` is a Hugging Face repo or local folder
+//!   (default `minishlab/potion-retrieval-32M`); downloaded once by [`crate::hub`].
 //! - `http`: any OpenAI-compatible `/v1/embeddings` endpoint (Mistral, OpenAI, Ollama…)
 //!   via `CAIRN_EMBED_URL`, `CAIRN_EMBED_MODEL`, `CAIRN_EMBED_API_KEY`. Adds a network
 //!   round trip to every query.
@@ -14,9 +15,11 @@
 //! Loading never blocks a query: [`EmbedHandle`] loads in the background, and searches
 //! simply skip the semantic channel until it is ready.
 
+use crate::bert::Bert;
 use crate::db::{Result, meta_get, meta_set};
 use crate::vector::quantize;
 use rusqlite::{Connection, params};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -26,6 +29,11 @@ pub trait Embedder: Send + Sync {
     /// Identity of the model; changing it re-embeds everything.
     fn id(&self) -> &str;
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
+    /// Embed a search query. Models trained with a query instruction add it here;
+    /// stored documents never get one.
+    fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
+        Ok(self.embed(&[query.to_string()])?.pop().unwrap_or_default())
+    }
 }
 
 // ---------------------------------------------------------------- model2vec
@@ -38,9 +46,9 @@ pub struct Model2Vec {
 impl Model2Vec {
     /// Load from a local folder or a Hugging Face repo id.
     pub fn load(repo_or_path: &str) -> Result<Self> {
-        let model =
-            model2vec_rs::model::StaticModel::from_pretrained(repo_or_path, None, Some(true), None)
-                .map_err(|e| format!("loading model2vec model `{repo_or_path}`: {e}"))?;
+        let dir = crate::hub::model_dir(repo_or_path)?;
+        let model = model2vec_rs::model::StaticModel::from_pretrained(&dir, None, Some(true), None)
+            .map_err(|e| format!("loading model2vec model `{repo_or_path}`: {e:#}"))?;
         Ok(Self {
             id: format!("model2vec:{repo_or_path}"),
             model,
@@ -204,15 +212,78 @@ pub fn from_env() -> Result<Option<Arc<dyn Embedder>>> {
                 .filter(|k| !k.is_empty());
             Some(Arc::new(Http::new(url, model, key)?))
         }
-        "local" => Some(Arc::new(Model2Vec::load(
-            model.as_deref().unwrap_or(DEFAULT_LOCAL_MODEL),
-        )?)),
+        "local" => Some(load_local(model.as_deref().unwrap_or(DEFAULT_LOCAL_MODEL))?),
         other => {
             return Err(
                 format!("unknown CAIRN_EMBED provider `{other}` (local, http, hash, off)").into(),
             );
         }
     })
+}
+
+type Loader = fn(&str) -> Result<Arc<dyn Embedder>>;
+
+/// Local architectures by the `model_type` in the model's config.json. Anything else
+/// is loaded as Model2Vec.
+const LOCAL_MODELS: &[(&str, Loader)] = &[("bert", |m| Ok(Arc::new(Bert::load(m)?)))];
+
+fn load_local(repo_or_path: &str) -> Result<Arc<dyn Embedder>> {
+    let dir = crate::hub::model_dir(repo_or_path)?;
+    let config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
+    match LOCAL_MODELS
+        .iter()
+        .find(|(t, _)| config["model_type"].as_str() == Some(t))
+    {
+        Some((_, load)) => load(repo_or_path),
+        None => Ok(Arc::new(Model2Vec::load(repo_or_path)?)),
+    }
+}
+
+/// Remembers the vectors of recent queries, so an agent repeating a search doesn't
+/// pay for the model again. Every embedder in an [`EmbedHandle`] is wrapped in one.
+struct QueryCache {
+    inner: Arc<dyn Embedder>,
+    /// Least recently used first.
+    recent: Mutex<VecDeque<(String, Vec<f32>)>>,
+}
+
+impl QueryCache {
+    const CAPACITY: usize = 256;
+
+    fn new(inner: Arc<dyn Embedder>) -> Self {
+        Self {
+            inner,
+            recent: Mutex::default(),
+        }
+    }
+}
+
+impl Embedder for QueryCache {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+    fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.inner.embed(texts)
+    }
+    fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
+        {
+            let mut recent = self.recent.lock().unwrap();
+            if let Some(i) = recent.iter().position(|(q, _)| q == query) {
+                let hit = recent.remove(i).expect("in range");
+                let v = hit.1.clone();
+                recent.push_back(hit);
+                return Ok(v);
+            }
+        }
+        let v = self.inner.embed_query(query)?;
+        let mut recent = self.recent.lock().unwrap();
+        recent.push_back((query.to_string(), v.clone()));
+        if recent.len() > Self::CAPACITY {
+            recent.pop_front();
+        }
+        Ok(v)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -245,7 +316,7 @@ impl EmbedHandle {
             slot: Arc::new(OnceLock::new()),
             error: Arc::default(),
         };
-        let _ = h.slot.set(Some(e));
+        let _ = h.slot.set(Some(Arc::new(QueryCache::new(e))));
         h
     }
 
@@ -265,7 +336,9 @@ impl EmbedHandle {
                     None
                 }
             };
-            let _ = h2.slot.set(loaded);
+            let _ = h2
+                .slot
+                .set(loaded.map(|e| Arc::new(QueryCache::new(e)) as Arc<dyn Embedder>));
         });
         h
     }

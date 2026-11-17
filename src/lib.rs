@@ -2,7 +2,7 @@
 //!
 //! - [`store`]: graph writes and the one-call `recall`
 //! - [`search`]: hybrid retrieval (exact, keyword, semantic) with metadata filters
-//! - [`embed`] / [`vector`]: embeddings and the in-memory vector index
+//! - [`embed`] / [`vector`]: embeddings and the in-memory vector index; [`hub`]: model downloads; [`bert`]: the bge encoder
 //! - [`index`]: keeps keyword, substring, vocabulary and embedding indexes in sync
 //! - [`backup`]: hourly snapshots when memory changed, restore, JSONL export to git
 //! - [`brief`]: token-budgeted summary injected at session start
@@ -14,6 +14,7 @@
 
 pub mod attention;
 pub mod backup;
+pub mod bert;
 pub mod brief;
 pub mod config;
 #[cfg(unix)]
@@ -22,6 +23,7 @@ pub mod db;
 pub mod embed;
 pub mod git;
 pub mod hooks;
+pub mod hub;
 pub mod index;
 pub mod jobs;
 pub mod mcp;

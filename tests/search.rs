@@ -767,3 +767,35 @@ fn results_record_how_they_were_found() {
         assert!(pos.windows(2).all(|w| w[0] < w[1]), "{list:?}");
     }
 }
+
+#[test]
+fn a_repeated_query_does_not_run_the_model_again() {
+    struct Counting(Hash, std::sync::atomic::AtomicUsize);
+    impl cairn::embed::Embedder for Counting {
+        fn id(&self) -> &str {
+            self.0.id()
+        }
+        fn embed(&self, texts: &[String]) -> cairn::db::Result<Vec<Vec<f32>>> {
+            self.0.embed(texts)
+        }
+        fn embed_query(&self, query: &str) -> cairn::db::Result<Vec<f32>> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.0.embed(&[query.to_string()])?.remove(0))
+        }
+    }
+    let model = Arc::new(Counting(Hash::new(256), Default::default()));
+    let mut s = store().with_embedder(EmbedHandle::ready(model.clone()));
+    seed(&mut s);
+    s.embed_pending().unwrap();
+    let calls = || model.1.load(std::sync::atomic::Ordering::SeqCst);
+
+    let first = s.recall("token rotation", opts(Mode::Semantic)).unwrap();
+    assert_eq!(calls(), 1);
+    assert_eq!(
+        s.recall("token rotation", opts(Mode::Semantic)).unwrap(),
+        first
+    );
+    assert_eq!(calls(), 1, "answered from the cache");
+    s.recall("invoice schedule", opts(Mode::Semantic)).unwrap();
+    assert_eq!(calls(), 2, "a new query runs the model");
+}

@@ -837,6 +837,13 @@ pub fn search(store: &Store, query: &str, o: &SearchOpts) -> Result<Hits> {
     }
     let lookup_only =
         exact.is_some() && !query.contains(char::is_whitespace) && o.mode != Mode::Exact;
+    // Embed the query on another thread while the other channels run.
+    let embedding = (matches!(o.mode, Mode::Hybrid | Mode::Semantic) && !lookup_only).then(|| {
+        store.query_embedder().map(|e| {
+            let q = query.to_string();
+            std::thread::spawn(move || e.embed_query(&q))
+        })
+    });
 
     // Exact substring.
     if matches!(o.mode, Mode::Exact) {
@@ -889,14 +896,20 @@ pub fn search(store: &Store, query: &str, o: &SearchOpts) -> Result<Hits> {
     }
 
     // Semantic.
-    if matches!(o.mode, Mode::Hybrid | Mode::Semantic) && !lookup_only {
+    if let Some(embedding) = embedding {
         // When the filter can't be checked inside the vector scan, over-fetch and let fusion filter.
         let k = if allowed.as_ref().is_some_and(|a| !a.exact_without_db()) {
             512
         } else {
             64
         };
-        match store.semantic_hits(query, k, allowed.as_ref())? {
+        let hits = match embedding.map(|h| h.join()) {
+            Err(why) => Err(why),
+            Ok(Ok(Ok(q))) => store.semantic_hits(&q, k, allowed.as_ref())?,
+            Ok(Ok(Err(err))) => Err(format!("unavailable: {err}")),
+            Ok(Err(_)) => Err("unavailable: the embedder panicked".into()),
+        };
+        match hits {
             Ok(rows) => {
                 f.add(&rows, W_SEMANTIC, "semantic")?;
             }

@@ -1,7 +1,7 @@
 //! Graph operations: write (remember / supersede / forget) and read (recall).
 
 use crate::db::Result;
-use crate::embed::{EmbedHandle, EmbedState};
+use crate::embed::{EmbedHandle, EmbedState, Embedder};
 use crate::index::index_row;
 use crate::search::{self, Allowed, Filter, Mode, SearchOpts};
 use crate::util::{est_tokens, norm_text, now, slug_id, slug_rel, source_path};
@@ -245,20 +245,25 @@ impl Store {
         }
     }
 
-    /// Nearest rows to `query` by embedding. `Ok(Err(reason))` when the semantic channel
-    /// can't run: "off", "warming up", or "unavailable: …".
+    /// The embedder for a query, or why the semantic channel can't run: "off",
+    /// "warming up", or "unavailable: …".
+    pub fn query_embedder(&self) -> std::result::Result<std::sync::Arc<dyn Embedder>, String> {
+        match self.embed.state() {
+            EmbedState::Ready(_) => Ok(self.embed.get().expect("ready")),
+            EmbedState::Loading => Err("warming up (model loading)".into()),
+            EmbedState::Off => Err("off".into()),
+            EmbedState::Failed(why) => Err(format!("unavailable: {why}")),
+        }
+    }
+
+    /// Nearest rows to the embedded query `q`. `Ok(Err(reason))` when nothing is
+    /// embedded yet.
     pub fn semantic_hits(
         &self,
-        query: &str,
+        q: &[f32],
         k: usize,
         allowed: Option<&Allowed>,
     ) -> Result<std::result::Result<Vec<i64>, String>> {
-        let e = match self.embed.state() {
-            EmbedState::Ready(_) => self.embed.get().expect("ready"),
-            EmbedState::Loading => return Ok(Err("warming up (model loading)".into())),
-            EmbedState::Off => return Ok(Err("off".into())),
-            EmbedState::Failed(why) => return Ok(Err(format!("unavailable: {why}"))),
-        };
         {
             let mut slot = self.vindex.borrow_mut();
             let fresh = match slot.as_mut() {
@@ -273,13 +278,9 @@ impl Store {
         let Some(idx) = slot.as_ref().filter(|v| !v.is_empty()) else {
             return Ok(Err("warming up (nothing embedded yet)".into()));
         };
-        let q = match e.embed(&[query.to_string()]) {
-            Ok(mut v) => v.pop().unwrap_or_default(),
-            Err(err) => return Ok(Err(format!("unavailable: {err}"))),
-        };
         let allow_fn = |r: i64| allowed.is_none_or(|a| a.maybe_admits(r));
         let hits = idx.search(
-            &q,
+            q,
             k,
             if allowed.is_some() {
                 Some(&allow_fn)
