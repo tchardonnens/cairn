@@ -88,12 +88,28 @@ pub fn relay(sock: UnixStream) -> std::io::Result<()> {
     let mut up = sock.try_clone()?;
     writeln!(up, "{}", hello())?;
     std::thread::spawn(move || {
-        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut up);
+        let _ = pump(&mut std::io::stdin().lock(), &mut up);
         let _ = up.shutdown(std::net::Shutdown::Write);
     });
     let mut down = sock;
-    std::io::copy(&mut down, &mut std::io::stdout().lock())?;
-    Ok(())
+    pump(&mut down, &mut std::io::stdout().lock())
+}
+
+/// Copy until EOF with plain reads and writes. On Linux, `io::copy` between a pipe and a
+/// Unix socket uses splice, and the relay then stalled with a request never reaching the
+/// daemon (tests/mcp.rs `sessions_share_one_daemon` hung in most runs on Linux).
+fn pump(r: &mut impl std::io::Read, w: &mut impl Write) -> std::io::Result<()> {
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = match r.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        w.write_all(&buf[..n])?;
+        w.flush()?;
+    }
 }
 
 /// Background work (embedding, backups) runs once per graph, not once per client.
