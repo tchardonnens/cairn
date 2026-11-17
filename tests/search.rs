@@ -799,3 +799,49 @@ fn a_repeated_query_does_not_run_the_model_again() {
     s.recall("invoice schedule", opts(Mode::Semantic)).unwrap();
     assert_eq!(calls(), 2, "a new query runs the model");
 }
+
+/// Embeds by meaning for one concept, rate limiting, whatever the wording. Every other
+/// text is somewhat similar (cosine 0.7, inside both semantic cutoffs), as with a real model.
+struct Throttling;
+impl cairn::embed::Embedder for Throttling {
+    fn id(&self) -> &str {
+        "test:throttling"
+    }
+    fn embed(&self, texts: &[String]) -> cairn::db::Result<Vec<Vec<f32>>> {
+        Ok(texts
+            .iter()
+            .map(|t| {
+                let t = t.to_lowercase();
+                if t.contains("rate limited") || t.contains("throttling") {
+                    vec![1.0, 0.0]
+                } else {
+                    vec![0.7, 0.51f32.sqrt()]
+                }
+            })
+            .collect())
+    }
+}
+
+#[test]
+fn one_word_keyword_matches_do_not_crowd_out_semantic_hits() {
+    let mut s = store().with_embedder(EmbedHandle::ready(Arc::new(Throttling)));
+    seed(&mut s);
+    s.embed_pending().unwrap();
+    let top = RecallOpts {
+        limit: 1,
+        ..opts(Mode::Hybrid)
+    };
+    let out = entities(&s.recall("throttling nightly", top).unwrap());
+    assert!(
+        out.contains("svc:auth"),
+        "billing matched only the stray word: {out}"
+    );
+}
+
+#[test]
+fn one_word_keyword_matches_still_answer_without_semantic_search() {
+    let mut s = store().with_embedder(EmbedHandle::off());
+    seed(&mut s);
+    let out = entities(&s.recall("throttling nightly", opts(Mode::Hybrid)).unwrap());
+    assert!(out.contains("svc:billing"), "{out}");
+}
