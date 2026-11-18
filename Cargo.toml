@@ -34,3 +34,7 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# Optimize dependencies in debug builds so `cargo test` (no --release) stays fast at runtime.
+[profile.dev.package."*"]
+opt-level = 3
