@@ -500,3 +500,67 @@ fn as_of_rebuilds_the_graph_at_a_past_moment() {
     assert_eq!(past.resolve("svc:later").unwrap(), None);
     assert_eq!(past.resolve("auth").unwrap().as_deref(), Some("svc:auth"));
 }
+
+#[test]
+fn tidy_retires_pr_noise_and_notes_on_long_closed_prs() {
+    let mut s = store();
+    remember(
+        &mut s,
+        json!({"entities": [
+                 {"id": "pr:acme/shop#1", "type": "pull_request"},
+                 {"id": "pr:acme/shop#2", "type": "pull_request"}],
+               "observations": [
+                 {"entity": "pr:acme/shop#1", "text": "Status: waiting on review"},
+                 {"entity": "pr:acme/shop#1", "text": "Retries declines once"},
+                 {"entity": "pr:acme/shop#2", "text": "Status: waiting on review"}]}),
+    );
+    let old = cairn::util::now() - 8 * 86_400;
+    s.conn
+        .execute_batch(&format!(
+            "INSERT INTO observations(node_id, text, norm, created_at) VALUES
+               ('pr:acme/shop#1', 'State: merged', 'state: merged', {old}),
+               ('pr:acme/shop#1', 'Opened by @ina', 'opened by @ina', {old}),
+               ('pr:acme/shop#2', 'State: merged', 'state: merged', {now});",
+            now = cairn::util::now()
+        ))
+        .unwrap();
+    let plan = s.tidy(false).unwrap();
+    assert_eq!(plan.len(), 2, "{plan:?}");
+    s.tidy(true).unwrap();
+    assert!(s.tidy(false).unwrap().is_empty());
+    let live = |id: &str| -> Vec<String> {
+        s.conn
+            .prepare(
+                "SELECT text FROM observations WHERE node_id = ?1 AND valid_to IS NULL ORDER BY id",
+            )
+            .unwrap()
+            .query_map([id], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        live("pr:acme/shop#1"),
+        ["Retries declines once", "State: merged"]
+    );
+    assert_eq!(
+        live("pr:acme/shop#2").len(),
+        2,
+        "merged under a week ago: kept"
+    );
+}
+
+#[test]
+fn remember_rejects_pr_boilerplate() {
+    let mut s = store();
+    let input: RememberIn = serde_json::from_value(
+        json!({"observations": [{"entity": "pr:acme/shop#1", "text": "Checks: CI passing"}]}),
+    )
+    .unwrap();
+    assert!(
+        s.remember(&input)
+            .unwrap_err()
+            .to_string()
+            .contains("gh pr view")
+    );
+}

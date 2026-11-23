@@ -14,9 +14,9 @@ USAGE:
   cairn recall [query] [--mode hybrid|exact|keyword|semantic] [--type T] [--namespace NS]
                [--source PATH] [--related-to ID] [--since 7d] [--case-sensitive] [--depth N] [--budget N]
   cairn reindex                 Embed everything not yet embedded (downloads the model if needed)
-  cairn tidy [--apply]          Merge duplicate PR entities, fix types, drop empty entities
+  cairn tidy [--apply]          Merge duplicate PR entities, fix types, retire notes on long-closed PRs, drop empty entities
   cairn stats                   Counts of entities, facts, relations, stale items
-  cairn refresh                 Flag facts stale from git changes since last run
+  cairn refresh                 Flag facts stale: git changes since last run, dated snapshots over a week old
   cairn path                    Print the database path in use
   cairn hook session-start      Claude Code SessionStart hook (reads JSON on stdin)
   cairn hook stop               Claude Code Stop hook (active with CAIRN_NUDGE=1)

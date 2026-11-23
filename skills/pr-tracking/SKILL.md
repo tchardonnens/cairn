@@ -15,9 +15,9 @@ A hook records each PR you act on. It fires after any `gh pr …` command (creat
 - records its state as one fact, `State: draft | open | in review | merged | closed`. *In review* means reviewers were requested or have reviewed, with `(approved)` or `(changes requested)` once they decide. A change supersedes the old fact, so earlier states remain as dated history;
 - links it `part_of` the project: an existing `project`/`repo` entity named after the repository (or with `owner/repo` as an alias), otherwise a new `project:<repo>`;
 - links it `touches` the entities its changed files describe: `file:<path>` entities and entities whose facts cite those files, services first;
-- adds `Branch <head> into <base>` and `Opened by @<login>`, and `authored_by` when that person is already in the graph.
+- adds `Branch <head> into <base>`, and `authored_by` when that person is already in the graph.
 
-At session start, PRs still draft, open or in review are re-checked in the background, so merges and closes done on GitHub show up. State comes from `gh pr view` when the GitHub CLI is installed and signed in, otherwise from the action itself (`gh pr merge` means merged).
+State is refreshed whenever an agent acts on the PR again (run `cairn pr record <PR>` to refresh one by hand). It comes from `gh pr view` when the GitHub CLI is installed and signed in, otherwise from the action itself (`gh pr merge` means merged).
 
 You don't need to save any of that yourself, and don't write `State:` facts by hand.
 

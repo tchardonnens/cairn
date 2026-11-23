@@ -18,8 +18,6 @@ use std::process::Command;
 
 pub const PR_TYPE: &str = "pull_request";
 const STATE_PREFIX: &str = "State: ";
-/// CI, mergeability and last activity live in one fact too, superseded on change.
-pub const CHECKS_PREFIX: &str = "Checks: ";
 /// Entity types that stand for a project.
 pub const PROJECT_TYPES: &[&str] = &["project", "repo", "repository"];
 /// At most this many `touches` links per PR, so a sweeping refactor doesn't wire the
@@ -201,8 +199,6 @@ pub struct PrInfo {
     pub head: Option<String>,
     pub base: Option<String>,
     pub files: Vec<String>,
-    /// CI, mergeability and last activity, as `Checks: …` text. `None` when unknown.
-    pub checks: Option<String>,
 }
 
 impl PrInfo {
@@ -216,7 +212,6 @@ impl PrInfo {
             head: None,
             base: None,
             files: Vec::new(),
-            checks: None,
         }
     }
 
@@ -273,7 +268,6 @@ impl PrInfo {
             head: s("headRefName"),
             base: s("baseRefName"),
             files,
-            checks: checks_text(v),
         })
     }
 
@@ -284,73 +278,6 @@ impl PrInfo {
             None => format!("{STATE_PREFIX}{}", st.label()),
         })
     }
-}
-
-/// `Checks: CI failing (lint, tests); conflicts with base; last activity 2026-10-29`,
-/// from the `statusCheckRollup`, `mergeStateStatus`, `mergeable` and `updatedAt` fields.
-fn checks_text(v: &Value) -> Option<String> {
-    let s = |o: &Value, k: &str| {
-        o.get(k)
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_uppercase()
-    };
-    let mut parts = Vec::new();
-    if let Some(checks) = v.get("statusCheckRollup").and_then(Value::as_array)
-        && !checks.is_empty()
-    {
-        let mut failing: Vec<String> = Vec::new();
-        let mut pending = 0;
-        for c in checks {
-            // CheckRun: status + conclusion; StatusContext: state.
-            let outcome = match s(c, "conclusion").as_str() {
-                "" => s(c, "state"),
-                o => o.to_string(),
-            };
-            let name = c
-                .get("name")
-                .or_else(|| c.get("context"))
-                .and_then(Value::as_str)
-                .unwrap_or("check");
-            match outcome.as_str() {
-                "FAILURE" | "ERROR" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE" => {
-                    if !failing.iter().any(|f| f == name) {
-                        failing.push(name.to_string());
-                    }
-                }
-                "PENDING" | "EXPECTED" => pending += 1,
-                "" if s(c, "status") != "COMPLETED" => pending += 1,
-                _ => {}
-            }
-        }
-        parts.push(if !failing.is_empty() {
-            let more = failing.len().saturating_sub(4);
-            failing.truncate(4);
-            let more = if more > 0 {
-                format!(", +{more}")
-            } else {
-                String::new()
-            };
-            format!("CI failing ({}{more})", failing.join(", "))
-        } else if pending > 0 {
-            "CI pending".to_string()
-        } else {
-            "CI passing".to_string()
-        });
-    }
-    if s(v, "mergeable") == "CONFLICTING" || s(v, "mergeStateStatus") == "DIRTY" {
-        parts.push("conflicts with base".to_string());
-    } else if s(v, "mergeStateStatus") == "BEHIND" {
-        parts.push("behind base".to_string());
-    }
-    if let Some(day) = v
-        .get("updatedAt")
-        .and_then(Value::as_str)
-        .and_then(|t| t.get(..10))
-    {
-        parts.push(format!("last activity {day}"));
-    }
-    (!parts.is_empty()).then(|| format!("{CHECKS_PREFIX}{}", parts.join("; ")))
 }
 
 // ---------------------------------------------------------------- detecting PR actions
@@ -661,7 +588,7 @@ pub fn actions_in_hook(input: &Value) -> Vec<Action> {
 
 // ---------------------------------------------------------------- asking the forge
 
-const GH_FIELDS: &str = "number,title,state,isDraft,url,author,headRefName,baseRefName,reviewDecision,reviewRequests,latestReviews,files,statusCheckRollup,mergeStateStatus,mergeable,updatedAt";
+const GH_FIELDS: &str = "number,title,state,isDraft,url,author,headRefName,baseRefName,reviewDecision,reviewRequests,latestReviews,files";
 
 /// `gh pr view` for a target, run in `cwd` (so a bare number or branch means this repo).
 /// `None` when gh is missing, not signed in, or the PR can't be found.
@@ -937,9 +864,6 @@ pub fn record(store: &mut Store, info: &PrInfo) -> Result<String> {
     if let (Some(h), Some(b)) = (&info.head, &info.base) {
         observations.push(fact(format!("Branch {h} into {b}")));
     }
-    if let Some(a) = &info.author {
-        observations.push(fact(format!("Opened by @{a}")));
-    }
 
     let mut relations = vec![RelationIn {
         from: id.clone(),
@@ -991,20 +915,6 @@ pub fn record(store: &mut Store, info: &PrInfo) -> Result<String> {
                     ..Default::default()
                 })?;
                 changed = format!(": {}", &new[STATE_PREFIX.len()..]);
-            }
-        }
-    }
-    if let Some(new) = &info.checks {
-        match prefixed_fact(store, &id, CHECKS_PREFIX)? {
-            Some((_, old)) if old == *new => {}
-            Some((fid, _)) => {
-                store.supersede_observation(fid, Some(new), Some(&url))?;
-            }
-            None => {
-                store.remember(&RememberIn {
-                    observations: vec![fact(new.clone())],
-                    ..Default::default()
-                })?;
             }
         }
     }
@@ -1202,33 +1112,6 @@ mod tests {
         assert_eq!(
             PrState::parse("in review (approved)"),
             Some(PrState::InReview)
-        );
-    }
-
-    #[test]
-    fn summarizes_checks() {
-        let v = |x: Value| checks_text(&x);
-        assert_eq!(v(json!({})), None);
-        assert_eq!(
-            v(json!({"statusCheckRollup": [
-                {"name": "lint", "status": "COMPLETED", "conclusion": "FAILURE"},
-                {"name": "labeler", "status": "COMPLETED", "conclusion": "CANCELLED"},
-                {"context": "buildkite/prs", "state": "PENDING"}],
-              "mergeStateStatus": "DIRTY", "updatedAt": "2026-10-29T10:00:00Z"})),
-            Some("Checks: CI failing (lint); conflicts with base; last activity 2026-10-29".into())
-        );
-        assert_eq!(
-            v(
-                json!({"statusCheckRollup": [{"name": "t", "status": "IN_PROGRESS", "conclusion": ""}],
-                     "mergeStateStatus": "BEHIND"})
-            ),
-            Some("Checks: CI pending; behind base".into())
-        );
-        assert_eq!(
-            v(
-                json!({"statusCheckRollup": [{"name": "t", "status": "COMPLETED", "conclusion": "SUCCESS"}]})
-            ),
-            Some("Checks: CI passing".into())
         );
     }
 

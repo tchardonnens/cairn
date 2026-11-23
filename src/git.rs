@@ -1,5 +1,6 @@
-//! Git-aware staleness: facts whose source file changed in commits since the last
-//! session are flagged stale, so the agent re-verifies them instead of trusting them.
+//! Staleness: facts whose source file changed in commits since the last session, and
+//! dated snapshots over a week old, are flagged stale, so the agent re-verifies them
+//! instead of trusting them.
 
 use crate::db::{Result, meta_get, meta_set};
 use rusqlite::{Connection, params};
@@ -22,17 +23,20 @@ pub(crate) fn git(root: &Path, args: &[&str]) -> Option<String> {
 /// HEAD and the current one. Only facts recorded before the newest commit are
 /// flagged, so knowledge written after the change isn't marked stale.
 ///
+/// Dated snapshots are aged first (see `flag_old_snapshots`), git repo or not.
+///
 /// Returns the number of newly flagged items.
 pub fn refresh_staleness(conn: &Connection, root: &Path) -> Result<usize> {
+    let aged = flag_old_snapshots(conn)?;
     if !root.join(".git").exists() {
-        return Ok(0);
+        return Ok(aged);
     }
     let Some(head) = git(root, &["rev-parse", "HEAD"]) else {
-        return Ok(0);
+        return Ok(aged);
     };
     let last = meta_get(conn, "git_head");
     if last.as_deref() == Some(head.as_str()) {
-        return Ok(0);
+        return Ok(aged);
     }
     let mut flagged = 0;
     if let Some(last) = last {
@@ -61,5 +65,16 @@ pub fn refresh_staleness(conn: &Connection, root: &Path) -> Result<usize> {
         }
     }
     meta_set(conn, "git_head", &head)?;
-    Ok(flagged)
+    Ok(aged + flagged)
+}
+
+/// Flag dated snapshots ("2026-11-05: …", "As of …") once they are over a week old:
+/// they describe a moment, and nothing else tells when that moment has passed.
+pub fn flag_old_snapshots(conn: &Connection) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE observations SET stale = 1
+          WHERE valid_to IS NULL AND stale = 0 AND created_at < ?1
+            AND (text GLOB '20[0-9][0-9]-[01][0-9]-[0-3][0-9]*' OR text LIKE 'As of %')",
+        [crate::util::now() - 7 * 86_400],
+    )?)
 }

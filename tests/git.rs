@@ -81,3 +81,28 @@ fn changed_source_files_flag_facts_stale() {
     .unwrap();
     assert_eq!(s.stats().unwrap().stale, 0);
 }
+
+#[test]
+fn dated_snapshots_go_stale_after_a_week() {
+    let mut s = Store::new(db::open_in_memory().unwrap(), "/nonexistent".into());
+    let input: RememberIn = serde_json::from_value(json!({"observations": [
+        {"entity": "svc:a", "text": "2026-11-01: rollout at 10%"},
+        {"entity": "svc:a", "text": "As of Monday the canary is green"},
+        {"entity": "svc:a", "text": "Retries are capped at 3"}
+    ]}))
+    .unwrap();
+    s.remember(&input).unwrap();
+    assert_eq!(refresh_staleness(&s.conn, &s.root).unwrap(), 0, "fresh");
+    s.conn
+        .execute(
+            "UPDATE observations SET created_at = ?1",
+            [now() - 8 * 86_400],
+        )
+        .unwrap();
+    assert_eq!(refresh_staleness(&s.conn, &s.root).unwrap(), 2);
+    assert_eq!(
+        refresh_staleness(&s.conn, &s.root).unwrap(),
+        0,
+        "idempotent"
+    );
+}

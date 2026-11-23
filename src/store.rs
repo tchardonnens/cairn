@@ -582,6 +582,16 @@ impl Store {
         {
             return Err("nothing to remember: pass entities, observations and/or relations".into());
         }
+        if let Some(o) = input.observations.iter().find(|o| {
+            let t = o.text.trim_start();
+            t.starts_with("Opened by @") || t.starts_with("Checks: ")
+        }) {
+            return Err(format!(
+                "don't save `{}`: PR authors and CI checks go stale within hours; `gh pr view` has them live",
+                o.text.trim()
+            )
+            .into());
+        }
         let mut report = RememberReport::default();
         let tx = crate::db::write_tx(&self.conn)?;
         for e in &input.entities {
@@ -781,7 +791,8 @@ impl Store {
     }
 
     /// Repair what older versions let in: PR entities under non-canonical ids or types,
-    /// prefixed entities typed `thing`, and entities with neither facts nor relations.
+    /// prefixed entities typed `thing`, PR boilerplate, status notes on PRs closed over a
+    /// week ago, and entities with neither facts nor relations.
     /// Returns one line per change; `apply` false only reports.
     pub fn tidy(&self, apply: bool) -> Result<Vec<String>> {
         let mut log = Vec::new();
@@ -849,6 +860,36 @@ impl Store {
                         .execute("UPDATE nodes SET type = ?2 WHERE id = ?1", params![id, t])?;
                     self.reindex_node(&id)?;
                 }
+            }
+        }
+        // PR boilerplate cairn no longer writes, and status notes on PRs merged or
+        // closed over a week ago: retire them (kept as history).
+        let week_ago = now() - 7 * 86_400;
+        let noise: Vec<(i64, String, String)> = self
+            .conn
+            .prepare(
+                "SELECT o.id, o.node_id, o.text FROM observations o JOIN nodes n ON n.id = o.node_id
+                  WHERE n.type = ?1 AND o.valid_to IS NULL AND (
+                    o.text LIKE 'Checks: %' OR o.text LIKE 'Opened by @%'
+                    OR ((o.text LIKE 'Status:%' OR o.text LIKE 'Next:%' OR o.text LIKE 'Blocked:%')
+                        AND EXISTS (SELECT 1 FROM observations st WHERE st.node_id = o.node_id
+                          AND st.valid_to IS NULL AND st.created_at < ?2
+                          AND (st.text LIKE 'State: merged%' OR st.text LIKE 'State: closed%'))))
+                  ORDER BY o.id",
+            )?
+            .query_map(params![crate::pr::PR_TYPE, week_ago], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        for (oid, node, text) in noise {
+            let short: String = text.chars().take(60).collect();
+            log.push(format!("retire #{oid} on `{node}`: {short}"));
+            if apply {
+                self.conn.execute(
+                    "UPDATE observations SET valid_to = ?2 WHERE id = ?1",
+                    params![oid, now()],
+                )?;
+                self.set_text(oid * 2 + 1, None)?;
             }
         }
         let orphans: Vec<String> = self
@@ -1121,7 +1162,7 @@ impl Store {
                 s,
                 "){}",
                 if *stale {
-                    " ⚠ stale: source changed since"
+                    " ⚠ stale: may be outdated, verify"
                 } else {
                     ""
                 }
