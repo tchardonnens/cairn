@@ -512,6 +512,7 @@ fn tidy_retires_pr_noise_and_notes_on_long_closed_prs() {
                "observations": [
                  {"entity": "pr:acme/shop#1", "text": "Status: waiting on review"},
                  {"entity": "pr:acme/shop#1", "text": "Retries declines once"},
+                 {"entity": "pr:acme/shop#1", "text": "2026-11-02: rebased on main"},
                  {"entity": "pr:acme/shop#2", "text": "Status: waiting on review"}]}),
     );
     let old = cairn::util::now() - 8 * 86_400;
@@ -525,7 +526,7 @@ fn tidy_retires_pr_noise_and_notes_on_long_closed_prs() {
         ))
         .unwrap();
     let plan = s.tidy(false).unwrap();
-    assert_eq!(plan.len(), 2, "{plan:?}");
+    assert_eq!(plan.len(), 3, "{plan:?}");
     s.tidy(true).unwrap();
     assert!(s.tidy(false).unwrap().is_empty());
     let live = |id: &str| -> Vec<String> {

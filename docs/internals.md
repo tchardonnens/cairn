@@ -123,7 +123,7 @@ CAIRN_EMBED_API_KEY=...
 
 ## Staleness
 
-When the server starts (and at `SessionStart`), cairn diffs git `HEAD` against the `HEAD` it saw last time. Facts and relations whose `source` points at a changed file, and that were recorded at or before that commit, are flagged ⚠ stale. They stay flagged in recalls until the agent re-saves them with `remember` (still true) or `supersede`s them. `filter: {"stale": true}` lists them all. Sources like `./src/a.rs:42`, `src/a.rs#L10-20` and absolute paths inside the repo all resolve to `src/a.rs`; URLs and prose never go stale. Separately, facts that open with a date (`2026-11-05: …`) or `As of …` are flagged stale once they are a week old: they describe a moment. `cairn tidy` retires status notes (`Status:`, `Next:`, `Blocked:`) on PRs merged or closed over a week ago.
+When the server starts (and at `SessionStart`), cairn diffs git `HEAD` against the `HEAD` it saw last time. Facts and relations whose `source` points at a changed file, and that were recorded at or before that commit, are flagged ⚠ stale. They stay flagged in recalls until the agent re-saves them with `remember` (still true) or `supersede`s them. `filter: {"stale": true}` lists them all. Sources like `./src/a.rs:42`, `src/a.rs#L10-20` and absolute paths inside the repo all resolve to `src/a.rs`; URLs and prose never go stale. Separately, facts that open with a date (`2026-11-05: …`) or `As of …` are flagged stale once they are a week old: they describe a moment. `cairn tidy` retires status notes (`Status:`, `Next:`, `Blocked:`) and dated snapshots on PRs merged or closed over a week ago.
 
 ## Pull requests
 

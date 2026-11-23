@@ -584,7 +584,8 @@ impl Store {
         }
         if let Some(o) = input.observations.iter().find(|o| {
             let t = o.text.trim_start();
-            t.starts_with("Opened by @") || t.starts_with("Checks: ")
+            (t.starts_with("Opened by @") && !t.trim_end()[11..].contains(char::is_whitespace))
+                || t.starts_with("Checks: ")
         }) {
             return Err(format!(
                 "don't save `{}`: PR authors and CI checks go stale within hours; `gh pr view` has them live",
@@ -791,8 +792,8 @@ impl Store {
     }
 
     /// Repair what older versions let in: PR entities under non-canonical ids or types,
-    /// prefixed entities typed `thing`, PR boilerplate, status notes on PRs closed over a
-    /// week ago, and entities with neither facts nor relations.
+    /// prefixed entities typed `thing`, PR boilerplate, status notes and dated snapshots on PRs
+    /// closed over a week ago, and entities with neither facts nor relations.
     /// Returns one line per change; `apply` false only reports.
     pub fn tidy(&self, apply: bool) -> Result<Vec<String>> {
         let mut log = Vec::new();
@@ -870,8 +871,10 @@ impl Store {
             .prepare(
                 "SELECT o.id, o.node_id, o.text FROM observations o JOIN nodes n ON n.id = o.node_id
                   WHERE n.type = ?1 AND o.valid_to IS NULL AND (
-                    o.text LIKE 'Checks: %' OR o.text LIKE 'Opened by @%'
-                    OR ((o.text LIKE 'Status:%' OR o.text LIKE 'Next:%' OR o.text LIKE 'Blocked:%')
+                    o.text LIKE 'Checks: %'
+                    OR (o.text LIKE 'Opened by @%' AND instr(trim(substr(o.text, 12)), ' ') = 0)
+                    OR ((o.text LIKE 'Status:%' OR o.text LIKE 'Next:%' OR o.text LIKE 'Blocked:%'
+                         OR o.text LIKE 'As of %' OR o.text GLOB '20[0-9][0-9]-[01][0-9]-[0-3][0-9]*')
                         AND EXISTS (SELECT 1 FROM observations st WHERE st.node_id = o.node_id
                           AND st.valid_to IS NULL AND st.created_at < ?2
                           AND (st.text LIKE 'State: merged%' OR st.text LIKE 'State: closed%'))))
