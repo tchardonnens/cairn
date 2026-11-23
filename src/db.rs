@@ -5,36 +5,12 @@ use std::path::{Path, PathBuf};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
-/// v4: agent jobs started from attention items, and dismissed items. Neither counts as
-/// a memory write: they are work queue state, not knowledge.
-const SCHEMA_V4: &str = r#"
-CREATE TABLE IF NOT EXISTS jobs (
-  id          INTEGER PRIMARY KEY,
-  key         TEXT NOT NULL,           -- attention item key, e.g. fix_ci:pr:acme/shop#7
-  fingerprint TEXT NOT NULL,           -- the item's reason when queued; a new reason is new work
-  kind        TEXT NOT NULL,
-  entity      TEXT NOT NULL,
-  prompt      TEXT NOT NULL,
-  cwd         TEXT NOT NULL,
-  state       TEXT NOT NULL,           -- queued, running, done, failed, canceled
-  pid         INTEGER,
-  exit_code   INTEGER,
-  log_path    TEXT,
-  outcome     TEXT,
-  created_at  INTEGER NOT NULL,
-  started_at  INTEGER,
-  finished_at INTEGER
-);
-CREATE INDEX IF NOT EXISTS jobs_key ON jobs(key);
-CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state);
-CREATE TABLE IF NOT EXISTS dismissed (
-  key         TEXT PRIMARY KEY,
-  fingerprint TEXT NOT NULL,
-  at          INTEGER NOT NULL
-);
-"#;
+/// v5: drop the agent job queue and dismissed items, removed with `cairn next`.
+const SCHEMA_V5: &str = "DROP TABLE IF EXISTS jobs;
+DROP TABLE IF EXISTS dismissed;
+DELETE FROM meta WHERE key = 'pr_sync_at';";
 
 /// v3: a write counter, bumped by triggers on every change to what memory says
 /// (entities, aliases, facts, relations), whichever process makes it. Reads (access
@@ -212,7 +188,7 @@ fn configure(conn: &Connection) -> Result<()> {
             conn.execute_batch(SCHEMA)?;
             conn.execute_batch(SCHEMA_V2)?;
             conn.execute_batch(SCHEMA_V3)?;
-            conn.execute_batch(SCHEMA_V4)?;
+            conn.execute_batch(SCHEMA_V5)?;
             if version == 1 {
                 // Existing graph: build the new indexes from what's already in `fts`.
                 crate::index::backfill(conn)?;

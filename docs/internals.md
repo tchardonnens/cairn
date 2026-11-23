@@ -134,14 +134,13 @@ cairn keeps track of the pull requests agents work on, per project. A `PostToolU
 - **What it changes:** `touches` links to the entities its changed files describe (`file:` entities, and entities with facts citing those files, services first; at most 15).
 - **Who and where:** branch, author, and `authored_by` when the person is known.
 
-State comes from `gh pr view` when the GitHub CLI is installed and signed in, and is otherwise inferred from the action. The hook runs asynchronously, so it adds no latency to the agent's turn, and exits immediately for any other command. At session start, PRs still in flight are re-checked in a detached background process (at most every 10 minutes), which catches merges and closes made on GitHub.
+State comes from `gh pr view` when the GitHub CLI is installed and signed in, and is otherwise inferred from the action. The hook runs asynchronously, so it adds no latency to the agent's turn, and exits immediately for any other command.
 
 The `pr-tracking` skill tells agents what the hook can't infer (services the change affects, why it exists, decisions it implements) and how to answer "what's open on this project?": `recall` with `filter: {"type": "pull_request", "related_to": "project:shop"}`. From a terminal:
 
 ```bash
 cairn pr list [--all]          # in flight, or everything, with states
 cairn pr record <url|number>   # track a PR the hook didn't see (opened in the browser, by a teammate)
-cairn pr sync                  # re-check every open PR now
 ```
 
 ## Backups

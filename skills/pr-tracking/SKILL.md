@@ -33,12 +33,11 @@ Reuse ids from a `recall` rather than inventing near-duplicates.
 
 ## When the hook didn't see it
 
-The hook can't see a PR opened in the browser, by a teammate, or in a host without hooks. Record it in one step, and it then gets synced like the others:
+The hook can't see a PR opened in the browser, by a teammate, or in a host without hooks. Record it in one step:
 
 ```bash
 "${CLAUDE_PLUGIN_ROOT}/scripts/cairn" pr record https://github.com/acme/shop/pull/42
 "${CLAUDE_PLUGIN_ROOT}/scripts/cairn" pr record 42            # this repository
-"${CLAUDE_PLUGIN_ROOT}/scripts/cairn" pr sync                 # re-check every open PR now
 ```
 
 If `CLAUDE_PLUGIN_ROOT` isn't set, the launcher is `scripts/cairn` two directories above this file.

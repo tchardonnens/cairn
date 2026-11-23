@@ -46,21 +46,8 @@ To prebuild it, or for any other MCP client, run `cargo install --path .` and re
 | `remember(entities[], observations[], relations[])` | Batched, idempotent save. Facts can cite a file or URL. |
 | `supersede(fact_id, new_text?)` | Retire a fact that changed, with its replacement; without `new_text` when it simply stopped being true. |
 | `forget(entity \| fact_id)` | Delete something that was wrong. |
-| `next()` | What needs attention (see [Agent jobs](#agent-jobs)). |
 
 Two skills tell agents when to use these: `project-memory`, and `pr-tracking`, which records the pull requests they open or review. A hook also tracks PRs automatically from `gh pr …` commands and GitHub tools.
-
-## Agent jobs
-
-cairn lists what needs you: PRs with failing CI, conflicts, review comments or no activity for a week, work blocked on a quiet PR, and old "next:" notes. `cairn next` lists them, and agents get the same list from the `next()` tool.
-
-`cairn run <key>` queues an item for your coding agent (`CAIRN_JOB_CMD`, by default `codex exec`), and `cairn jobs work` runs the queue in your clone of the repository. Know what that means before you run it:
-
-- **The agent changes code and pushes.** For a PR, it commits in a worktree and pushes to the PR branch with `--force-with-lease`. It never merges, closes, approves or comments.
-- **It runs with your agent's account, tokens and permissions.**
-- **Nothing runs unless you start it.**
-
-Logs are in `<graph dir>/jobs/<n>.log`; `cairn jobs show <n>` prints a job's prompt and log.
 
 ## Where memory lives
 
@@ -78,8 +65,6 @@ Put settings in `~/.config/cairn/env`. This works with every host, including Cod
 | `CAIRN_EMBED_MODEL` | `BAAI/bge-small-en-v1.5` | for `local`, a Hugging Face repo or a folder (for `http`, the model name). The default is a 133 MB download and takes about 6 ms per query on an Apple M1. `minishlab/potion-retrieval-32M` is under a millisecond but misses more paraphrased queries |
 | `CAIRN_DB` | per project | use one graph file for everything |
 | `CAIRN_BRIEF` | `off` | at session start, inject `stale` facts only, or the `full` brief |
-| `CAIRN_JOB_CMD` | `codex exec --skip-git-repo-check --cd {cwd} -` | agent command for jobs |
-| `CAIRN_REPOS` | `~/Dev:~/src:~/code` | where your repository clones live |
 | `CAIRN_BACKUP_DIR`, `CAIRN_BACKUP_GIT` | | backup folder, and a git repository for a readable JSONL history |
 | `CAIRN_MENUBAR` | `1` | macOS: `0` hides the menu bar icon (click it for sessions, graph size and growth, export to zip or JSON lines, back up now) |
 | `CAIRN_DAEMON` | `1` | `0` runs each session's server in its own process instead of sharing one background daemon |
@@ -103,14 +88,12 @@ Some settings send memory off your machine, by design:
 
 - **`CAIRN_BACKUP_GIT` pushes.** Each backup commits the whole graph as JSONL and runs `git push` if the repository has a remote. Use a private remote, or none.
 - **`CAIRN_EMBED=http` sends your text.** Every entity and fact goes to `CAIRN_EMBED_URL`, with `CAIRN_EMBED_API_KEY` as a bearer token. The default, `local`, sends nothing.
-- **Agent jobs run as you.** See [Agent jobs](#agent-jobs). Memory and GitHub text in their prompts is quoted (`> `) and marked as untrusted data, but anyone who can write to the graph can still try to steer a job. Read the prompt (`cairn jobs show <n>`) before you run `cairn jobs work`.
 
 ## CLI
 
 ```
 cairn recall [query] [--type T] [--related-to ID] [--since 7d] …
-cairn next | run <key> | dismiss <key> | jobs [list | show <n> | cancel <n> | work]
-cairn pr list [--all] | pr record <url> | pr sync
+cairn pr list [--all] | pr record <url>
 cairn backup [list | restore latest] | export [--out FILE]
 cairn reindex | stats | path | version
 ```

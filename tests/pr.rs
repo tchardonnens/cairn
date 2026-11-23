@@ -207,24 +207,6 @@ fn tracks_a_pr_through_its_life() {
     // Earlier states stay as history.
     assert_eq!(facts(&s, id, false), ["State: draft", "State: in review"]);
     drop(s);
-
-    // Merged on GitHub, outside any session: the sync catches it.
-    assert!(env.cairn(&["pr", "list"], "", true).contains("in review"));
-    env.gh_says(gh_pr(7, json!({"state": "MERGED"})));
-    let out = env.cairn(&["pr", "sync"], "", true);
-    assert!(out.contains("in review (approved) → merged"), "{out}");
-    assert!(
-        env.cairn(&["pr", "list"], "", true)
-            .contains("no open pull requests")
-    );
-    assert!(
-        env.cairn(&["pr", "list", "--all"], "", true)
-            .contains("merged")
-    );
-    // Nothing active left: a later sync asks gh nothing.
-    std::fs::remove_file(env.tmp.path().join("gh.log")).unwrap();
-    env.cairn(&["pr", "sync"], "", true);
-    assert!(!env.tmp.path().join("gh.log").exists());
 }
 
 #[test]
@@ -293,41 +275,4 @@ fn links_to_an_existing_project_and_works_without_gh() {
         )
         .unwrap();
     assert_eq!(prs, 2);
-}
-
-#[test]
-fn sync_checks_hand_saved_prs_without_a_url() {
-    let env = Env::new();
-    let mut s = env.store();
-    s.remember(
-        &serde_json::from_value(json!({
-            "entities": [
-                {"id": "pr:shop-12", "name": "shop#12 retry declines", "type": "pr"},
-                {"id": "pr:acme/shop#3", "type": "pull_request", "aliases": ["https://github.com/acme/shop/pull/3"]}
-            ],
-            "observations": [{"entity": "pr:shop-12", "text": "Merged soon, hopefully."}]
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    drop(s);
-
-    // The owner comes from the other shop PR; GitHub's answer wins over the note.
-    env.gh_says(gh_pr(12, json!({"state": "CLOSED"})));
-    env.cairn(&["pr", "sync"], "", true);
-
-    let s = env.store();
-    assert_eq!(
-        current_state(&s, "pr:shop-12").unwrap(),
-        Some(PrState::Closed)
-    );
-    let twin: i64 = s
-        .conn
-        .query_row(
-            "SELECT count(*) FROM nodes WHERE id = 'pr:acme/shop#12'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(twin, 0, "sync updates the hand-saved entity, no duplicate");
 }

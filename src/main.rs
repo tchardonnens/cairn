@@ -14,13 +14,6 @@ USAGE:
   cairn recall [query] [--mode hybrid|exact|keyword|semantic] [--type T] [--namespace NS]
                [--source PATH] [--related-to ID] [--since 7d] [--case-sensitive] [--depth N] [--budget N]
   cairn reindex                 Embed everything not yet embedded (downloads the model if needed)
-  cairn next                    What needs attention: failing CI, conflicts, reviews, stalled work
-  cairn run <KEY>               Queue an agent job on an item from `cairn next`
-  cairn dismiss <KEY>           Hide an item from `cairn next` until its reason changes
-  cairn jobs [list]             Agent jobs, newest first
-  cairn jobs show <ID>          A job's prompt and log
-  cairn jobs cancel <ID>        Cancel a queued or running job
-  cairn jobs work               Run queued jobs in the foreground until none are left
   cairn tidy [--apply]          Merge duplicate PR entities, fix types, drop empty entities
   cairn stats                   Counts of entities, facts, relations, stale items
   cairn refresh                 Flag facts stale from git changes since last run
@@ -38,7 +31,6 @@ USAGE:
                                 FILE.zip holds graph.db (restorable) and graph.jsonl
   cairn pr list [--all]         Pull requests tracked for this project, by state
   cairn pr record <PR> [-R o/r] Track a PR now: URL, number or branch (uses gh when present)
-  cairn pr sync                 Re-check open PRs with gh (also runs in the background at session start)
   cairn version
 
 ENV:
@@ -55,11 +47,7 @@ ENV:
   CAIRN_BACKUP=off    Disable automatic hourly backups
   CAIRN_BACKUP_DIR    Backup folder (default ~/.local/share/cairn/backups)
   CAIRN_BACKUP_EVERY  Minimum time between automatic backups (default 1h; 30m, 6h, 1d...)
-  CAIRN_BACKUP_GIT    Git repository for readable JSONL history, committed at each backup
-  CAIRN_JOB_CMD       Agent command for jobs; {cwd} is the directory, the prompt comes on stdin
-                      (default: codex exec --skip-git-repo-check --cd {cwd} -)
-  CAIRN_JOBS_MAX      Concurrent agent jobs (default 1)
-  CAIRN_REPOS         Folders holding repository clones, colon-separated (default ~/Dev:~/src:~/code)";
+  CAIRN_BACKUP_GIT    Git repository for readable JSONL history, committed at each backup";
 
 fn flag(args: &[String], name: &str) -> Option<usize> {
     args.iter()
@@ -211,53 +199,6 @@ fn run() -> db::Result<ExitCode> {
             }
         }
         "pr" => return pr_command(rest),
-        "next" => {
-            let store = hooks::open_store(None)?;
-            let items = cairn::attention::items(&store)?;
-            if items.is_empty() {
-                println!("Nothing needs attention.");
-            }
-            for i in items {
-                println!(
-                    "{} {} · {}: {}{}\n    {}",
-                    ["!!", "! ", "  "][i.severity.min(2) as usize],
-                    i.label,
-                    i.name,
-                    i.reason,
-                    i.url.map(|u| format!(" ({u})")).unwrap_or_default(),
-                    if i.runnable {
-                        format!("cairn run {}", i.key)
-                    } else {
-                        format!("cairn dismiss {}", i.key)
-                    }
-                );
-            }
-        }
-        "run" | "dismiss" => {
-            let store = hooks::open_store(None)?;
-            let Some(key) = rest.first() else {
-                eprintln!("usage: cairn {cmd} <KEY>   (keys come from `cairn next`)");
-                return Ok(ExitCode::from(2));
-            };
-            if cmd == "dismiss" {
-                if !cairn::attention::dismiss(&store, key)? {
-                    eprintln!("no item `{key}` (see `cairn next`)");
-                    return Ok(ExitCode::FAILURE);
-                }
-                println!("Dismissed until it changes.");
-            } else {
-                let Some(item) = cairn::attention::items(&store)?
-                    .into_iter()
-                    .find(|i| i.key == *key)
-                else {
-                    eprintln!("no item `{key}` (see `cairn next`)");
-                    return Ok(ExitCode::FAILURE);
-                };
-                let id = cairn::jobs::enqueue(&store, &item)?;
-                println!("Job #{id} queued. Run it with `cairn jobs work`.");
-            }
-        }
-        "jobs" => return jobs_command(rest),
         "tidy" => {
             let apply = rest.iter().any(|a| a == "--apply");
             let store = hooks::open_store(None)?;
@@ -301,64 +242,6 @@ fn run() -> db::Result<ExitCode> {
         "help" | "--help" | "-h" => println!("{USAGE}"),
         other => {
             eprintln!("unknown command `{other}`\n\n{USAGE}");
-            return Ok(ExitCode::from(2));
-        }
-    }
-    Ok(ExitCode::SUCCESS)
-}
-
-fn jobs_command(rest: &[String]) -> db::Result<ExitCode> {
-    use cairn::jobs;
-    let store = hooks::open_store(None)?;
-    let id = || {
-        rest.get(1)
-            .and_then(|v| v.trim_start_matches('#').parse::<i64>().ok())
-    };
-    match rest.first().map(String::as_str) {
-        Some("list") | None => {
-            for j in jobs::list(&store, 30)? {
-                println!(
-                    "#{} {:<8} {} {}  {}",
-                    j.id,
-                    j.state,
-                    j.kind,
-                    j.entity,
-                    j.log_path.unwrap_or_default()
-                );
-            }
-        }
-        Some("show") => {
-            let Some(j) = id().map(|i| jobs::get(&store, i)).transpose()?.flatten() else {
-                eprintln!("usage: cairn jobs show <ID>");
-                return Ok(ExitCode::from(2));
-            };
-            let prompt: String =
-                store
-                    .conn
-                    .query_row("SELECT prompt FROM jobs WHERE id = ?1", [j.id], |r| {
-                        r.get(0)
-                    })?;
-            println!(
-                "#{} {} {} in {}\n\n{prompt}\n",
-                j.id, j.state, j.entity, j.cwd
-            );
-            if let Some(p) = &j.log_path {
-                println!(
-                    "--- {p}\n{}",
-                    std::fs::read_to_string(p).unwrap_or_default()
-                );
-            }
-        }
-        Some("cancel") => match id() {
-            Some(i) if jobs::cancel(&store, i)? => println!("Job #{i} canceled."),
-            _ => {
-                eprintln!("no queued or running job with that id");
-                return Ok(ExitCode::FAILURE);
-            }
-        },
-        Some("work") => jobs::Runner::new(store)?.drain()?,
-        Some(other) => {
-            eprintln!("unknown `cairn jobs {other}`\n\n{USAGE}");
             return Ok(ExitCode::from(2));
         }
     }
@@ -485,15 +368,6 @@ fn pr_command(rest: &[String]) -> db::Result<ExitCode> {
     let mut store = hooks::open_store(None)?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| store.root.clone());
     match rest.first().map(String::as_str) {
-        Some("sync") => {
-            let changed = pr::sync(&mut store, &cwd)?;
-            if changed.is_empty() {
-                println!("no changes");
-            }
-            for c in changed {
-                println!("{c}");
-            }
-        }
         Some("record") => {
             let Some(arg) = rest.get(1) else {
                 eprintln!("usage: cairn pr record <url|number|branch> [-R owner/repo]");
@@ -553,7 +427,7 @@ fn pr_command(rest: &[String]) -> db::Result<ExitCode> {
             }
         }
         Some(other) => {
-            eprintln!("unknown `cairn pr {other}`: use list, record or sync");
+            eprintln!("unknown `cairn pr {other}`: use list or record");
             return Ok(ExitCode::from(2));
         }
     }

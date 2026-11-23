@@ -80,13 +80,6 @@ pub fn tools() -> Value {
         "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}
       },
       {
-        "name": "next",
-        "title": "What needs attention",
-        "description": "List work that needs attention, from rules over project memory: pull requests with failing CI, conflicts or requested changes, approved PRs ready to merge, stale PRs, tasks blocked on quiet PRs, and aged 'next step' or 'waiting on' notes. Each item has a reason and a ready-to-run prompt. Use it when asked what to work on next, or to pick up unfinished work.",
-        "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "default": 10}}},
-        "annotations": {"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false}
-      },
-      {
         "name": "forget",
         "title": "Delete from project memory",
         "description": "Permanently delete an entity (with its facts and relations) or a single fact. For facts that merely changed, use `supersede` instead. Only use when something was wrong or should never have been saved.",
@@ -162,37 +155,6 @@ pub fn call_tool(store: &mut Store, name: &str, args: &Value) -> Result<String, 
             (None, Some(id)) => store.forget_observation(id).map_err(e),
             _ => Err("pass `entity` or `fact_id`".into()),
         },
-        "next" => {
-            let items = crate::attention::items(store).map_err(e)?;
-            if items.is_empty() {
-                return Ok("Nothing needs attention.".into());
-            }
-            let limit = n("limit").unwrap_or(10) as usize;
-            let mut out = String::new();
-            for i in items.iter().take(limit) {
-                out.push_str(&format!(
-                    "## {} · {} (`{}`)\n{}{}\nkey `{}`\n\n{}\n\n",
-                    i.label,
-                    i.name,
-                    i.entity,
-                    i.reason,
-                    i.url
-                        .as_deref()
-                        .map(|u| format!(" ({u})"))
-                        .unwrap_or_default(),
-                    i.key,
-                    if i.runnable {
-                        i.prompt.as_str()
-                    } else {
-                        "For the user to act on."
-                    }
-                ));
-            }
-            if items.len() > limit {
-                out.push_str(&format!("(+{} more)\n", items.len() - limit));
-            }
-            Ok(out)
-        }
         other => Err(format!("unknown tool `{other}`")),
     }
 }

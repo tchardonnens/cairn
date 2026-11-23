@@ -115,7 +115,7 @@ fn full_protocol_roundtrip() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["recall", "remember", "supersede", "next", "forget"]);
+    assert_eq!(names, ["recall", "remember", "supersede", "forget"]);
 
     let (msg, err) = c.call("remember", json!({
         "entities": [{"id": "svc:auth", "name": "Auth service", "type": "service", "summary": "Session tokens"}],
@@ -521,7 +521,13 @@ fn session_survives_daemon_restart() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let pid = pid.expect("daemon status file");
-    assert!(Command::new("kill").arg(pid.to_string()).status().unwrap().success());
+    assert!(
+        Command::new("kill")
+            .arg(pid.to_string())
+            .status()
+            .unwrap()
+            .success()
+    );
     std::thread::sleep(std::time::Duration::from_millis(300));
     let (out, err) = c.call("recall", json!({"query": "jwt"}));
     assert!(!err && out.contains("Tokens are JWTs"), "{out}");
