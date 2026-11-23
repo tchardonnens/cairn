@@ -11,16 +11,53 @@
 //!
 //! Run: cargo run --release --example replay -- [graph.db] [sessions dir]
 //! Defaults: $CAIRN_DB and ~/.codex/sessions. Embeddings follow CAIRN_EMBED (default local).
+//! `REPLAY_SAMPLE=K` replays only K recalls, spread evenly over time.
+//! `REPLAY_SESSIONS=N` replays only N sessions (with gold in this graph), spread evenly over time.
 
-use cairn::embed::EmbedHandle;
+use cairn::embed::{EmbedHandle, Embedder};
 use cairn::mcp::call_tool;
 use cairn::store::Store;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+/// Every replayed recall rebuilds the graph and re-embeds it; most texts repeat, so
+/// remember their vectors (a remote model would otherwise take minutes per recall).
+struct Cached {
+    inner: std::sync::Arc<dyn Embedder>,
+    seen: std::sync::Mutex<HashMap<String, Vec<f32>>>,
+}
+
+impl Embedder for Cached {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+    fn embed(&self, texts: &[String]) -> cairn::db::Result<Vec<Vec<f32>>> {
+        let miss: Vec<String> = {
+            let seen = self.seen.lock().unwrap();
+            let mut m: Vec<String> = texts
+                .iter()
+                .filter(|t| !seen.contains_key(*t))
+                .cloned()
+                .collect();
+            m.dedup();
+            m
+        };
+        if !miss.is_empty() {
+            let v = self.inner.embed(&miss)?;
+            self.seen.lock().unwrap().extend(miss.into_iter().zip(v));
+        }
+        let seen = self.seen.lock().unwrap();
+        Ok(texts.iter().map(|t| seen[t].clone()).collect())
+    }
+    fn embed_query(&self, q: &str) -> cairn::db::Result<Vec<f32>> {
+        self.inner.embed_query(q)
+    }
+}
+
 struct Recall {
     t: i64,
+    session: usize,
     args: Value,
     gold: BTreeSet<String>,
 }
@@ -97,6 +134,7 @@ fn session_recalls(
         if name == "recall" {
             recalls.push(Recall {
                 t,
+                session: 0,
                 args,
                 gold: BTreeSet::new(),
             });
@@ -142,6 +180,22 @@ fn neighbors<'a>(store: &Store, ids: impl Iterator<Item = &'a str>) -> BTreeSet<
     out
 }
 
+fn progress(done: usize, total: usize, started: std::time::Instant) {
+    const W: usize = 30;
+    let filled = W * done / total.max(1);
+    let secs = started.elapsed().as_secs();
+    let eta = if done > 0 {
+        format!("{}s left", secs * (total - done) as u64 / done as u64)
+    } else {
+        "…".into()
+    };
+    eprint!(
+        "\r\x1b[K[{}{}] {done}/{total}  {secs}s, {eta}",
+        "#".repeat(filled),
+        "-".repeat(W - filled)
+    );
+}
+
 fn main() {
     let mut argv = std::env::args().skip(1);
     let db = argv
@@ -181,11 +235,14 @@ fn main() {
         }
     }
 
-    let embed = EmbedHandle::load_now();
     // A model that failed to load would silently score as keyword-only search.
-    if let cairn::embed::EmbedState::Failed(why) = embed.state() {
-        panic!("embedder failed to load: {why}");
-    }
+    let embed = match cairn::embed::from_env().expect("embedder failed to load") {
+        Some(e) => EmbedHandle::ready(std::sync::Arc::new(Cached {
+            inner: e,
+            seen: Default::default(),
+        })),
+        None => EmbedHandle::off(),
+    };
     let modes: Vec<String> = std::env::var("REPLAY_MODES")
         .unwrap_or_else(|_| "hybrid,keyword,semantic".into())
         .split(',')
@@ -202,8 +259,37 @@ fn main() {
     let mut buckets = [0usize; 5];
     let text_only = std::env::var_os("REPLAY_TEXT").is_some();
     let (mut ranked, mut gold_total, mut at_k, mut mrr) = (0usize, 0usize, [0usize; 5], 0.0f64);
-    for f in &files {
-        for r in session_recalls(f, &fact_node, whole_session) {
+    let mut cases: Vec<Recall> = Vec::new();
+    let known: BTreeSet<String> = src
+        .prepare("SELECT id FROM nodes UNION SELECT alias FROM aliases")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut by_session: Vec<Vec<Recall>> = files
+        .iter()
+        .map(|f| session_recalls(f, &fact_node, whole_session))
+        .filter(|rs| {
+            rs.iter()
+                .any(|r| r.t >= first_fact && r.gold.iter().any(|g| known.contains(g)))
+        })
+        .collect();
+    by_session.sort_by_key(|rs| rs[0].t);
+    if let Some(n) = std::env::var("REPLAY_SESSIONS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0 && n < by_session.len())
+    {
+        let len = by_session.len();
+        by_session = (0..n)
+            .map(|i| std::mem::take(&mut by_session[i * len / n]))
+            .collect();
+        println!("sessions: {n} of {len} with gold in this graph");
+    }
+    for (si, rs) in by_session.into_iter().enumerate() {
+        for mut r in rs {
+            r.session = si;
             if r.t < first_fact {
                 continue;
             }
@@ -211,6 +297,32 @@ fn main() {
                 skipped_since += 1; // relative to the real clock, can't be replayed
                 continue;
             }
+            cases.push(r);
+        }
+    }
+    cases.sort_by_key(|r| r.t);
+    let all_cases = cases.len();
+    // REPLAY_SAMPLE=K keeps K recalls spread evenly over time, so a run is cheap but
+    // still covers the whole history (and is the same K on every run).
+    if let Some(k) = std::env::var("REPLAY_SAMPLE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&k| k > 0 && k < cases.len())
+    {
+        let n = cases.len();
+        let keep: Vec<usize> = (0..k).map(|i| i * n / k).collect();
+        cases = cases
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| keep.binary_search(i).is_ok())
+            .map(|(_, r)| r)
+            .collect();
+    }
+    let total = cases.len();
+    let started = std::time::Instant::now();
+    {
+        for (done, r) in cases.into_iter().enumerate() {
+            progress(done, total, started);
             let mut store = Store::as_of(&db, r.t, PathBuf::from("."))
                 .unwrap()
                 .with_embedder(embed.clone());
@@ -340,6 +452,9 @@ fn main() {
             }
         }
     }
+    progress(total, total, started);
+    eprintln!();
+    println!("replayed {total} of {all_cases} recalls");
     println!(
         "{} session files; gold = writes {}; skipped {skipped_since} recalls with `since`, {skipped_no_gold} with no pre-existing written entity",
         files.len(),
