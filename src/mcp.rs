@@ -67,14 +67,27 @@ pub fn tools() -> Value {
       {
         "name": "supersede",
         "title": "Replace an outdated fact",
-        "description": "Retire a fact that is no longer true (kept as history, no longer recalled). Pass `fact_id` with `new_text` when it changed, `fact_id` alone when it simply stopped being true (a resolved blocker, a finished step), or `relation` to retire a link. A ⚠ stale fact still true after checking: re-save it with `remember` to clear the flag. Something that was wrong from the start: `forget` it instead.",
+        "description": "Retire a fact that is no longer true (kept as history, no longer recalled). Pass `fact_id` with `new_text` when it changed, `fact_id` alone when it simply stopped being true (a resolved blocker, a finished step), or `relation` to retire a link. To change several at once (a focus's Status and Next), pass them all in `items`, one call. A ⚠ stale fact still true after checking: re-save it with `remember` to clear the flag. Something that was wrong from the start: `forget` it instead.",
         "inputSchema": {
           "type": "object",
           "properties": {
             "fact_id": {"type": "integer"},
             "new_text": {"type": "string"},
             "source": {"type": "string"},
-            "relation": {"type": "object", "properties": {"from": {"type": "string"}, "rel": {"type": "string"}, "to": {"type": "string"}}, "required": ["from", "rel", "to"]}
+            "relation": {"type": "object", "properties": {"from": {"type": "string"}, "rel": {"type": "string"}, "to": {"type": "string"}}, "required": ["from", "rel", "to"]},
+            "items": {
+              "type": "array",
+              "description": "Several changes in one call, each shaped like the single form: {fact_id, new_text?, source?} or {relation}. Applied in order; one failing doesn't stop the rest.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "fact_id": {"type": "integer"},
+                  "new_text": {"type": "string"},
+                  "source": {"type": "string"},
+                  "relation": {"type": "object", "properties": {"from": {"type": "string"}, "rel": {"type": "string"}, "to": {"type": "string"}}, "required": ["from", "rel", "to"]}
+                }
+              }
+            }
           }
         },
         "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}
@@ -132,30 +145,53 @@ pub fn call_tool(store: &mut Store, name: &str, args: &Value) -> Result<String, 
                 .map_err(|err| format!("invalid arguments: {err}"))?;
             store.remember(&input).map(|r| r.render()).map_err(e)
         }
-        "supersede" => {
-            if let Some(id) = args.get("fact_id").and_then(Value::as_i64) {
-                store
-                    .supersede_observation(id, s("new_text"), s("source"))
-                    .map_err(e)
-            } else if let Some(r) = args.get("relation") {
-                let g = |k: &str| {
-                    r.get(k)
-                        .and_then(Value::as_str)
-                        .ok_or(format!("relation.{k} is required"))
-                };
-                store
-                    .supersede_relation(g("from")?, g("rel")?, g("to")?)
-                    .map_err(e)
-            } else {
-                Err("pass `fact_id` (optionally with `new_text`) or `relation`".into())
+        "supersede" => match args.get("items").and_then(Value::as_array) {
+            Some(items) if !items.is_empty() => {
+                let results: Vec<_> = items.iter().map(|it| supersede_one(store, it)).collect();
+                let lines: Vec<String> = results
+                    .iter()
+                    .map(|r| match r {
+                        Ok(m) => m.clone(),
+                        Err(err) => format!("Error: {err}"),
+                    })
+                    .collect();
+                if results.iter().all(Result::is_err) {
+                    Err(lines.join("\n"))
+                } else {
+                    Ok(lines.join("\n"))
+                }
             }
-        }
+            Some(_) => Err("`items` is empty".into()),
+            None => supersede_one(store, args),
+        },
         "forget" => match (s("entity"), args.get("fact_id").and_then(Value::as_i64)) {
             (Some(ent), _) => store.forget_entity(ent).map_err(e),
             (None, Some(id)) => store.forget_observation(id).map_err(e),
             _ => Err("pass `entity` or `fact_id`".into()),
         },
         other => Err(format!("unknown tool `{other}`")),
+    }
+}
+
+/// One `supersede` change: `{fact_id, new_text?, source?}` or `{relation: {from, rel, to}}`.
+fn supersede_one(store: &mut Store, args: &Value) -> Result<String, String> {
+    let s = |k: &str| args.get(k).and_then(Value::as_str);
+    let e = |err: Box<dyn std::error::Error + Send + Sync>| err.to_string();
+    if let Some(id) = args.get("fact_id").and_then(Value::as_i64) {
+        store
+            .supersede_observation(id, s("new_text"), s("source"))
+            .map_err(e)
+    } else if let Some(r) = args.get("relation") {
+        let g = |k: &str| {
+            r.get(k)
+                .and_then(Value::as_str)
+                .ok_or(format!("relation.{k} is required"))
+        };
+        store
+            .supersede_relation(g("from")?, g("rel")?, g("to")?)
+            .map_err(e)
+    } else {
+        Err("pass `fact_id` (optionally with `new_text`), `relation`, or `items`".into())
     }
 }
 

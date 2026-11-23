@@ -45,7 +45,7 @@ Conventions:
 
 ## Focuses
 
-A focus (`focus:<slug>`, type `focus`) is one thread of work the user is driving now. When your work belongs to one, link its task, PR or issue with `part_of` -> the focus, and if its state changed, `supersede` the focus's `Status:`, `Next:` or `Blocked: <what> (<owner>)` fact. Keep one `Status:` and one `Next:` per focus. Details go on the work entities, not on the focus. `recall` with `filter: {"type": "focus"}` lists them.
+A focus (`focus:<slug>`, type `focus`) is one thread of work the user is driving now. When your work belongs to one, link its task, PR or issue with `part_of` -> the focus, and if its state changed, `supersede` the focus's `Status:`, `Next:` or `Blocked: <what> (<owner>)` facts, all in one call with `items`. Keep one `Status:` and one `Next:` per focus. Details go on the work entities, not on the focus. `recall` with `filter: {"type": "focus"}` lists them.
 
 ## Keeping it correct
 

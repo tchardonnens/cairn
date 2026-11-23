@@ -138,6 +138,34 @@ fn full_protocol_roundtrip() {
     );
     assert!(!err && out.contains("superseded by #2"), "{out}");
 
+    // Several at once: each applied, a bad one reported without stopping the rest.
+    c.call(
+        "remember",
+        json!({"observations": [
+            {"entity": "svc:auth", "text": "Status: rollout pending"},
+            {"entity": "svc:auth", "text": "Next: canary in staging"}
+        ]}),
+    );
+    let (out, err) = c.call(
+        "supersede",
+        json!({"items": [
+            {"fact_id": 3, "new_text": "Status: rolled out"},
+            {"fact_id": 4},
+            {"fact_id": 99}
+        ]}),
+    );
+    assert!(
+        !err && out.contains("#3 on `svc:auth` superseded by #5")
+            && out.contains("#4 on `svc:auth` retired")
+            && out.contains("Error: no current fact #99"),
+        "{out}"
+    );
+    let (out, err) = c.call("supersede", json!({"items": [{"fact_id": 99}]}));
+    assert!(
+        err && out.contains("#99"),
+        "all failing is a tool error: {out}"
+    );
+
     let (out, err) = c.call("recall", json!({}));
     assert!(
         err && out.contains("query"),
