@@ -59,6 +59,9 @@ final class Bar: NSObject, NSMenuDelegate {
         menu.addItem(header("cairn", detail: "v\(version)"))
         menu.addItem(row("\(sessions) active session\(sessions == 1 ? "" : "s")",
                          symbol: sessions > 0 ? "circle.fill" : "circle", tint: sessions > 0 ? .systemGreen : .tertiaryLabelColor))
+        if let embedder = status["embedder"] as? String {
+            menu.addItem(row("Embedder: \(embedder)", symbol: "cpu", tint: .secondaryLabelColor))
+        }
         if let busy { menu.addItem(row(busy, symbol: "hourglass", tint: .secondaryLabelColor)) }
 
         let graphs = (status["graphs"] as? [[String: Any]] ?? []).map(Graph.init)
@@ -78,8 +81,8 @@ final class Bar: NSObject, NSMenuDelegate {
             menu.addItem(gi)
             var line = "\(g.facts) facts · \(g.entities) entities"
             if g.today > 0 { line += " · +\(g.today) today" }
-            menu.addItem(detail(line, indent: true))
-            if let u = g.updated { menu.addItem(detail("updated \(relative(u))", indent: true)) }
+            menu.addItem(detail(line))
+            if let u = g.updated { menu.addItem(detail("updated \(relative(u))")) }
         }
 
         menu.addItem(.separator())
@@ -92,7 +95,7 @@ final class Bar: NSObject, NSMenuDelegate {
     func graphMenu(_ g: Graph) -> NSMenu {
         let m = NSMenu()
         m.autoenablesItems = false
-        m.addItem(detail(g.path, indent: false))
+        m.addItem(detail(g.path))
         m.addItem(.separator())
         m.addItem(action("Export as Zip…", symbol: "archivebox") { self.exportZip(g) })
         m.addItem(action("Export as JSON Lines…", symbol: "doc.text") { self.exportJSONL(g) })
@@ -212,11 +215,10 @@ final class Bar: NSObject, NSMenuDelegate {
         return i
     }
 
-    func detail(_ text: String, indent: Bool) -> NSMenuItem {
+    func detail(_ text: String) -> NSMenuItem {
         let i = NSMenuItem(title: text, action: nil, keyEquivalent: "")
         i.attributedTitle = NSAttributedString(string: text, attributes: [
             .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor])
-        i.indentationLevel = indent ? 2 : 0
         i.isEnabled = false
         return i
     }

@@ -293,7 +293,7 @@ pub fn run() -> std::io::Result<()> {
                     std::process::exit(0);
                 }
                 let graphs: Vec<PathBuf> = shared.workers.lock().unwrap().keys().cloned().collect();
-                let _ = std::fs::write(&status, status_json(n, &graphs).to_string());
+                let _ = std::fs::write(&status, status_json(n, &graphs, &shared.embed).to_string());
                 std::thread::sleep(Duration::from_secs(5));
             }
         });
@@ -351,8 +351,8 @@ fn client(conn: UnixStream, shared: &Arc<Shared>) -> std::io::Result<()> {
     serve_io(server, input, conn)
 }
 
-/// What the menu bar shows: sessions, and per graph its size and growth today.
-pub fn status_json(sessions: usize, graphs: &[PathBuf]) -> Value {
+/// What the menu bar shows: sessions, the embedder, and per graph its size and growth today.
+pub fn status_json(sessions: usize, graphs: &[PathBuf], embed: &EmbedHandle) -> Value {
     let graphs: Vec<Value> = graphs
         .iter()
         .map(|p| {
@@ -398,18 +398,51 @@ pub fn status_json(sessions: usize, graphs: &[PathBuf]) -> Value {
         "exe": std::env::current_exe().ok(),
         "data_dir": crate::db::data_dir(),
         "sessions": sessions,
+        "embedder": match embed.state() {
+            crate::embed::EmbedState::Ready(id) => embedder_name(&id).to_string(),
+            crate::embed::EmbedState::Loading => "loading…".into(),
+            crate::embed::EmbedState::Off => "off".into(),
+            crate::embed::EmbedState::Failed(why) => format!("failed: {why}"),
+        },
         "graphs": graphs,
     })
 }
 
-/// Show the menu bar icon, compiling it with the system `swiftc` on first use.
+/// The model name inside an embedder id: `http:<url>#mistral-embed` -> `mistral-embed`,
+/// `bert:BAAI/bge-small-en-v1.5` -> `BAAI/bge-small-en-v1.5`.
+fn embedder_name(id: &str) -> &str {
+    id.rsplit_once('#')
+        .map(|(_, m)| m)
+        .or_else(|| id.split_once(':').map(|(_, m)| m))
+        .unwrap_or(id)
+}
+
+#[test]
+fn embedder_names() {
+    assert_eq!(
+        embedder_name("http:https://api.mistral.ai/v1/embeddings#mistral-embed"),
+        "mistral-embed"
+    );
+    assert_eq!(
+        embedder_name("bert:BAAI/bge-small-en-v1.5"),
+        "BAAI/bge-small-en-v1.5"
+    );
+    assert_eq!(embedder_name("plain"), "plain");
+}
+
+/// Show the menu bar icon, compiling it with the system `swiftc` whenever its source changes.
 #[cfg(target_os = "macos")]
 fn menubar(status: &Path) {
+    use std::hash::{Hash, Hasher};
+    const SWIFT: &str = include_str!("../macos/CairnBar.swift");
+    // Named after the source, so any edit to the menu gets a fresh build.
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    SWIFT.hash(&mut h);
     let dir = crate::db::data_dir();
-    let bin = dir.join(format!("cairn-bar-{}", env!("CARGO_PKG_VERSION")));
+    let bin = dir.join(format!("cairn-bar-{:08x}", h.finish() as u32));
     if !bin.exists() {
         let src = dir.join("CairnBar.swift");
-        let built = std::fs::write(&src, include_str!("../macos/CairnBar.swift")).is_ok()
+        let built = std::fs::write(&src, SWIFT).is_ok()
             && std::process::Command::new("swiftc")
                 .args(["-O", "-o"])
                 .arg(&bin)
