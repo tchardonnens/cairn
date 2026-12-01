@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+llm/audit-labels.json
+llm/results/*.jsonl
+llm/results/inspection.md
+llm/results/label-noise-review.md
+judge/results/*.json
+judge/results/*.jsonl
+results.json
+advanced/results.json
+**/results/*.json
+llm/historical_search/Cargo.lock

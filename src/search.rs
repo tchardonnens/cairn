@@ -713,6 +713,7 @@ struct Fusion<'a> {
     via: HashMap<String, Vec<&'static str>>,
     fact_via: HashMap<i64, Vec<&'static str>>,
     fact_score: HashMap<i64, f64>,
+    channel_score: HashMap<&'static str, HashMap<String, f64>>,
 }
 
 impl<'a> Fusion<'a> {
@@ -763,16 +764,56 @@ impl<'a> Fusion<'a> {
             row_rank += 1;
             note_channel(self.via.entry(node.clone()).or_default(), channel);
             if seen.insert(node.clone()) {
-                *self.score.entry(node).or_insert(0.0) += weight / (RRF_K + entity_rank as f64);
+                let contribution = weight / (RRF_K + entity_rank as f64);
+                *self.score.entry(node.clone()).or_insert(0.0) += contribution;
+                *self
+                    .channel_score
+                    .entry(channel)
+                    .or_default()
+                    .entry(node)
+                    .or_insert(0.0) += contribution;
                 entity_rank += 1;
             }
         }
         Ok(seen.len())
     }
 
+    fn record_channel(&mut self, rows: &[i64], weight: f64, channel: &'static str) -> Result<()> {
+        let mut rank = 0usize;
+        let mut seen = HashSet::new();
+        for &rowid in rows {
+            if self.allowed.is_some_and(|a| !a.maybe_admits(rowid)) {
+                continue;
+            }
+            let Some(node) = self.node(rowid)? else {
+                continue;
+            };
+            if self.allowed.is_some_and(|a| !a.admits(rowid, &node)) {
+                continue;
+            }
+            if seen.insert(node.clone()) {
+                *self
+                    .channel_score
+                    .entry(channel)
+                    .or_default()
+                    .entry(node)
+                    .or_insert(0.0) += weight / (RRF_K + rank as f64);
+                rank += 1;
+            }
+        }
+        Ok(())
+    }
+
     fn add_entity(&mut self, id: String, weight: f64, channel: &'static str) {
         note_channel(self.via.entry(id.clone()).or_default(), channel);
-        *self.score.entry(id).or_insert(0.0) += weight / RRF_K;
+        let contribution = weight / RRF_K;
+        *self.score.entry(id.clone()).or_insert(0.0) += contribution;
+        *self
+            .channel_score
+            .entry(channel)
+            .or_default()
+            .entry(id)
+            .or_insert(0.0) += contribution;
     }
 }
 
@@ -881,6 +922,7 @@ pub fn search(store: &Store, query: &str, o: &SearchOpts) -> Result<Hits> {
         via: HashMap::new(),
         fact_via: HashMap::new(),
         fact_score: HashMap::new(),
+        channel_score: HashMap::new(),
     };
 
     // Exact id / alias / name: a lookup, not a search.
@@ -996,15 +1038,25 @@ pub fn search(store: &Store, query: &str, o: &SearchOpts) -> Result<Hits> {
     // Matching any one query word is a safety net for when meaning can't fill the results.
     // When the semantic channel fills them, one-stray-word matches only push its hits down
     // (bench/embed, bge-small: queries sharing no words with their fact, R@6 73% -> 87%).
-    if n_semantic < o.limit
-        && let Some(any) = or_fallback
-    {
-        f.add(&any, W_KEYWORD_ANY, "keyword")?;
+    if let Some(any) = or_fallback {
+        if n_semantic < o.limit {
+            f.add(&any, W_KEYWORD_ANY, "keyword")?;
+        } else {
+            f.record_channel(&any, W_KEYWORD_ANY, "keyword")?;
+        }
     }
 
+    let (keyword_rank, semantic_rank) = rank_channels(
+        store,
+        f.channel_score.get("keyword"),
+        f.channel_score.get("semantic"),
+    )?;
     let mut seeds: Vec<(String, f64)> = f.score.into_iter().collect();
     recency_boost(store, &mut seeds)?;
     seeds.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if o.mode == Mode::Hybrid && seeds.len() > 1 {
+        rerank_top_three(store, &keyword_rank, &semantic_rank, &mut seeds)?;
+    }
     seeds.truncate(o.limit);
     let mut matched = f.matched;
     if let Some(a) = &allowed
@@ -1045,6 +1097,114 @@ pub fn search(store: &Store, query: &str, o: &SearchOpts) -> Result<Hits> {
         fact_scores,
         relation_edges: HashMap::new(),
     })
+}
+
+fn rank_channels(
+    store: &Store,
+    keyword: Option<&HashMap<String, f64>>,
+    semantic: Option<&HashMap<String, f64>>,
+) -> Result<(HashMap<String, usize>, HashMap<String, usize>)> {
+    let ids: HashSet<&str> = keyword
+        .into_iter()
+        .chain(semantic)
+        .flat_map(HashMap::keys)
+        .map(String::as_str)
+        .collect();
+    let newest: i64 = store
+        .conn
+        .query_row("SELECT max(updated_at) FROM nodes", [], |row| row.get(0))?;
+    let mut factors = HashMap::new();
+    if !ids.is_empty() {
+        let placeholders = (0..ids.len()).map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT id, updated_at FROM nodes WHERE id IN ({placeholders})");
+        let mut stmt = store.conn.prepare(&sql)?;
+        for row in stmt.query_map(params_from_iter(ids.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })? {
+            let (id, updated_at) = row?;
+            factors.insert(
+                id,
+                1.0 + 2.0 * 0.5f64.powf((newest - updated_at) as f64 / (3.0 * 86_400.0)),
+            );
+        }
+    }
+    let rank = |scores: Option<&HashMap<String, f64>>| {
+        let mut rows: Vec<(String, f64)> = scores
+            .into_iter()
+            .flat_map(HashMap::iter)
+            .map(|(id, score)| (id.clone(), *score * factors.get(id).copied().unwrap_or(1.0)))
+            .collect();
+        rows.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        rows.into_iter()
+            .enumerate()
+            .map(|(position, (id, _))| (id, position + 1))
+            .collect()
+    };
+    Ok((rank(keyword), rank(semantic)))
+}
+
+fn calibrated_top_three_score(score: f64, max_score: f64, keyword_rr: f64, facts: i64) -> f64 {
+    2.0 * (score / max_score.max(f64::EPSILON)) + 0.5 * keyword_rr
+        - 0.05 * (facts as f64 + 1.0).ln()
+}
+
+/// Calibrate only the existing top-three order. The frozen weights were selected
+/// on early replay sessions and improved two untouched future periods. Keeping the
+/// set fixed makes recall at three and beyond invariant. A semantic guard prevents
+/// a lone keyword match from displacing a semantic top result.
+fn rerank_top_three(
+    store: &Store,
+    keyword_rank: &HashMap<String, usize>,
+    semantic_rank: &HashMap<String, usize>,
+    seeds: &mut [(String, f64)],
+) -> Result<()> {
+    let max_score = seeds
+        .iter()
+        .map(|(_, score)| *score)
+        .fold(0.0_f64, f64::max)
+        .max(f64::EPSILON);
+    let mut count = store.conn.prepare_cached(
+        "SELECT count(*) FROM observations WHERE node_id = ?1 AND valid_to IS NULL",
+    )?;
+    let mut head: Vec<(usize, String, f64, f64)> = seeds
+        .iter()
+        .take(3)
+        .enumerate()
+        .map(|(baseline_rank, (id, score))| {
+            let facts: i64 = count.query_row([id], |row| row.get(0))?;
+            let keyword_rr = keyword_rank
+                .get(id.as_str())
+                .map_or(0.0, |rank| 1.0 / *rank as f64);
+            let calibrated = calibrated_top_three_score(*score, max_score, keyword_rr, facts);
+            Ok((baseline_rank, id.clone(), *score, calibrated))
+        })
+        .collect::<Result<_>>()?;
+    head.sort_by(|a, b| b.3.total_cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+
+    let baseline_top = seeds[0].0.as_str();
+    let proposed_top = head[0].1.as_str();
+    let baseline_semantic_rank = semantic_rank
+        .get(baseline_top)
+        .copied()
+        .unwrap_or(usize::MAX);
+    let proposed_semantic_rank = semantic_rank
+        .get(proposed_top)
+        .copied()
+        .unwrap_or(usize::MAX);
+    if baseline_semantic_rank < proposed_semantic_rank {
+        head.sort_by_key(|item| {
+            if item.1 == baseline_top {
+                0
+            } else {
+                item.0 + 1
+            }
+        });
+    }
+
+    for (slot, (_, id, score, _)) in seeds.iter_mut().take(3).zip(head) {
+        *slot = (id, score);
+    }
+    Ok(())
 }
 
 /// Favor entities that changed recently: score × (1 + 2 · 0.5^(age / 3 days)).
@@ -1112,5 +1272,12 @@ mod tests {
         let e = edits1("atuh");
         assert!(e.contains(&"auth".to_string()));
         assert!(!e.contains(&"atuh".to_string()));
+    }
+
+    #[test]
+    fn calibrated_top_three_rewards_keyword_evidence_and_penalizes_large_entities() {
+        let focused = calibrated_top_three_score(0.9, 1.0, 1.0, 2);
+        let broad = calibrated_top_three_score(0.9, 1.0, 0.0, 200);
+        assert!(focused > broad);
     }
 }

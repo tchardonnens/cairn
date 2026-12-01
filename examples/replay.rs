@@ -562,16 +562,55 @@ fn main() {
                 if category == Category::Search
                     && let Some(writer) = negatives.as_mut()
                 {
+                    let mut channel_ranks: HashMap<&str, HashMap<String, usize>> = HashMap::new();
+                    for (name, mode) in [
+                        ("exact", cairn::search::Mode::Exact),
+                        ("keyword", cairn::search::Mode::Keyword),
+                        ("semantic", cairn::search::Mode::Semantic),
+                    ] {
+                        if let Ok(channel_hits) = cairn::search::search(
+                            &store,
+                            q,
+                            &cairn::search::SearchOpts {
+                                mode,
+                                limit: 25,
+                                filter: &filter,
+                                case_sensitive: false,
+                            },
+                        ) {
+                            channel_ranks.insert(
+                                name,
+                                channel_hits
+                                    .seeds
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(rank, (id, _))| (id, rank + 1))
+                                    .collect(),
+                            );
+                        }
+                    }
                     let candidates: Vec<Value> = hits
                         .seeds
                         .iter()
                         .enumerate()
                         .map(|(rank, (id, score))| {
+                            let ranks: serde_json::Map<String, Value> = channel_ranks
+                                .iter()
+                                .filter_map(|(channel, ranks)| {
+                                    ranks.get(id).map(|rank| ((*channel).into(), json!(rank)))
+                                })
+                                .collect();
                             json!({
                                 "rank": rank + 1,
                                 "id": id,
                                 "score": score,
                                 "via": hits.via.get(id).cloned().unwrap_or_default(),
+                                "channel_ranks": ranks,
+                                "context": candidate_context(
+                                    &store,
+                                    id,
+                                    hits.matched.get(id).map(Vec::as_slice).unwrap_or(&[]),
+                                ),
                                 "relevant": gold.contains(id),
                             })
                         })
@@ -579,7 +618,7 @@ fn main() {
                     serde_json::to_writer(
                         &mut *writer,
                         &json!({
-                            "schema_version": 1,
+                            "schema_version": 2,
                             "category": category.as_str(),
                             "timestamp": r.t,
                             "session": r.session,
@@ -752,6 +791,89 @@ fn has_recall_category(
     stats
         .iter()
         .any(|((found, _), stats)| *found == category && stats.cases > 0)
+}
+
+fn candidate_context(store: &Store, id: &str, matched: &[i64]) -> Value {
+    use rusqlite::OptionalExtension as _;
+
+    let node: Option<(String, String, Option<String>, i64, i64)> = store
+        .conn
+        .prepare_cached(
+            "SELECT name, type, summary, updated_at,
+                    (SELECT count(*) FROM observations o WHERE o.node_id = nodes.id AND o.valid_to IS NULL)
+             FROM nodes WHERE id = ?1",
+        )
+        .unwrap()
+        .query_row([id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+        })
+        .optional()
+        .unwrap();
+    let Some((name, kind, summary, updated_at, fact_count)) = node else {
+        return json!({});
+    };
+
+    let mut facts = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut by_id = store
+        .conn
+        .prepare_cached(
+            "SELECT text, source, created_at FROM observations
+             WHERE id = ?1 AND node_id = ?2 AND valid_to IS NULL",
+        )
+        .unwrap();
+    for fact_id in matched.iter().take(4) {
+        if let Some((text, source, created_at)) = by_id
+            .query_row(rusqlite::params![fact_id, id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .optional()
+            .unwrap()
+        {
+            seen.insert(*fact_id);
+            facts.push(json!({"id": fact_id, "text": text, "source": source, "created_at": created_at, "matched": true}));
+        }
+    }
+    if facts.len() < 4 {
+        let recent = store
+            .conn
+            .prepare_cached(
+                "SELECT id, text, source, created_at FROM observations
+                 WHERE node_id = ?1 AND valid_to IS NULL ORDER BY created_at DESC, id DESC LIMIT 8",
+            )
+            .unwrap()
+            .query_map([id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        for (fact_id, text, source, created_at) in recent {
+            if seen.insert(fact_id) {
+                facts.push(json!({"id": fact_id, "text": text, "source": source, "created_at": created_at, "matched": false}));
+                if facts.len() == 4 {
+                    break;
+                }
+            }
+        }
+    }
+    json!({
+        "name": name,
+        "type": kind,
+        "summary": summary,
+        "updated_at": updated_at,
+        "fact_count": fact_count,
+        "facts": facts,
+    })
 }
 
 fn print_rank_semantics(stats: &RankStats) {

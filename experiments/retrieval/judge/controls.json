@@ -1,0 +1,242 @@
+[
+  {
+    "name": "broad-vs-specific",
+    "query": "why did connectors-gateway session reuse cause upstream 429s?",
+    "candidates": [
+      {
+        "id": "specific",
+        "name": "MCP session pool 429 root cause",
+        "summary": "",
+        "facts": [
+          {
+            "text": "Reusing one upstream session across tenants exhausted the provider's per-session quota and returned HTTP 429.",
+            "source": "incident.md"
+          }
+        ]
+      },
+      {
+        "id": "broad",
+        "name": "Connectors performance project",
+        "summary": "Improve connector latency and reliability.",
+        "facts": [
+          {
+            "text": "The project covers pooling, serialization, and upstream performance.",
+            "source": "project.md"
+          }
+        ]
+      },
+      {
+        "id": "topical",
+        "name": "OAuth connector setup",
+        "summary": "Connector authentication configuration.",
+        "facts": [
+          {
+            "text": "OAuth clients use client_secret_basic.",
+            "source": "oauth.md"
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "specific": [
+        9,
+        10
+      ],
+      "broad": [
+        0,
+        5
+      ],
+      "topical": [
+        0,
+        2
+      ]
+    }
+  },
+  {
+    "name": "exact-id",
+    "query": "dashboard PR 74530",
+    "candidates": [
+      {
+        "id": "pr:mistralai/dashboard#74530",
+        "name": "#74530",
+        "summary": "Fix connector pagination",
+        "facts": []
+      },
+      {
+        "id": "pr:mistralai/dashboard#74503",
+        "name": "#74503",
+        "summary": "Unrelated connector cleanup",
+        "facts": []
+      },
+      {
+        "id": "project:dashboard",
+        "name": "Dashboard",
+        "summary": "Main product monorepo",
+        "facts": []
+      }
+    ],
+    "expected": {
+      "pr:mistralai/dashboard#74530": [
+        9,
+        10
+      ],
+      "pr:mistralai/dashboard#74503": [
+        0,
+        2
+      ],
+      "project:dashboard": [
+        0,
+        4
+      ]
+    }
+  },
+  {
+    "name": "stale-topical",
+    "query": "current rollout status of the connectors secrets migration",
+    "candidates": [
+      {
+        "id": "current",
+        "name": "Connectors secrets migration",
+        "summary": "Current status",
+        "facts": [
+          {
+            "text": "State 2026-12-01: rollout is paused at 25% pending the parity audit.",
+            "source": "status.md"
+          }
+        ]
+      },
+      {
+        "id": "stale",
+        "name": "Connectors secrets migration",
+        "summary": "Old status",
+        "facts": [
+          {
+            "text": "State 2026-09-01: rollout has not started.",
+            "source": "old-status.md"
+          }
+        ]
+      },
+      {
+        "id": "architecture",
+        "name": "Secrets API architecture",
+        "summary": "Credential storage design",
+        "facts": [
+          {
+            "text": "Credentials are stored in OpenBao through Secrets API.",
+            "source": "architecture.md"
+          }
+        ]
+      }
+    ],
+    "expected": {
+      "current": [
+        9,
+        10
+      ],
+      "stale": [
+        0,
+        3
+      ],
+      "architecture": [
+        0,
+        5
+      ]
+    }
+  },
+  {
+    "name": "multi-answer",
+    "query": "what are the current blockers and next steps for connector credential migration?",
+    "candidates": [
+      {
+        "id": "blocker",
+        "name": "Migration blocker",
+        "summary": "",
+        "facts": [
+          {
+            "text": "Current blocker: the two-way parity audit still finds remote-only secrets.",
+            "source": "blockers.md"
+          }
+        ]
+      },
+      {
+        "id": "next",
+        "name": "Migration next step",
+        "summary": "",
+        "facts": [
+          {
+            "text": "Next step: fix remote-only inventory gaps, rerun the audit, then resume the 25% rollout.",
+            "source": "plan.md"
+          }
+        ]
+      },
+      {
+        "id": "overview",
+        "name": "Connectors credential migration",
+        "summary": "Move credentials from PostgreSQL to Secrets API.",
+        "facts": []
+      }
+    ],
+    "expected": {
+      "blocker": [
+        8,
+        10
+      ],
+      "next": [
+        8,
+        10
+      ],
+      "overview": [
+        0,
+        6
+      ]
+    }
+  },
+  {
+    "name": "historical-stale-is-useful",
+    "query": "what was the connectors secrets rollout status on 2026-09-01?",
+    "candidates": [
+      {
+        "id": "historical",
+        "name": "Connectors secrets migration",
+        "summary": "",
+        "facts": [
+          {
+            "text": "State 2026-09-01: rollout has not started.",
+            "source": "old-status.md"
+          }
+        ]
+      },
+      {
+        "id": "current",
+        "name": "Connectors secrets migration",
+        "summary": "",
+        "facts": [
+          {
+            "text": "State 2026-12-01: rollout is paused at 25%.",
+            "source": "status.md"
+          }
+        ]
+      },
+      {
+        "id": "topical",
+        "name": "Secrets API",
+        "summary": "Internal secret storage service.",
+        "facts": []
+      }
+    ],
+    "expected": {
+      "historical": [
+        9,
+        10
+      ],
+      "current": [
+        0,
+        3
+      ],
+      "topical": [
+        0,
+        3
+      ]
+    }
+  }
+]
