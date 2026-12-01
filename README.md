@@ -63,6 +63,7 @@ Put settings in `~/.config/cairn/env`. This works with every host, including Cod
 |---|---|---|
 | `CAIRN_EMBED` | `local` | `local` (in-process model, downloaded once), `http` (any OpenAI-compatible endpoint: set `CAIRN_EMBED_URL`, `CAIRN_EMBED_MODEL`, `CAIRN_EMBED_API_KEY`), `hash` or `off` |
 | `CAIRN_EMBED_MODEL` | `BAAI/bge-small-en-v1.5` | for `local`, a Hugging Face repo or a folder (for `http`, the model name). The default is a 133 MB download and takes about 6 ms per query on an Apple M1. `minishlab/potion-retrieval-32M` is under a millisecond but misses more paraphrased queries |
+| `CAIRN_DECISION_URL` | | optional Jev-style endpoint; a base URL or `/v1/decisions` URL works. It may promote one of the existing top three results at `CAIRN_DECISION_MIN_CONFIDENCE` (default `0.5`); timeout/errors fall back locally after `CAIRN_DECISION_TIMEOUT_MS` (default `750`). |
 | `CAIRN_DB` | per project | use one graph file for everything |
 | `CAIRN_BRIEF` | `off` | at session start, inject `stale` facts only, or the `full` brief |
 | `CAIRN_BACKUP_DIR`, `CAIRN_BACKUP_GIT` | | backup folder, and a git repository for a readable JSONL history |
@@ -88,6 +89,7 @@ Some settings send memory off your machine, by design:
 
 - **`CAIRN_BACKUP_GIT` pushes.** Each backup commits the whole graph as JSONL and runs `git push` if the repository has a remote. Use a private remote, or none.
 - **`CAIRN_EMBED=http` sends your text.** Every entity and fact goes to `CAIRN_EMBED_URL`, with `CAIRN_EMBED_API_KEY` as a bearer token. The default, `local`, sends nothing.
+- **`CAIRN_DECISION_URL` sends each free-text query and the top three candidates.** Candidate context includes names, summaries and up to four facts, but not source URLs. Leave it unset for fully local recall.
 
 ## CLI
 

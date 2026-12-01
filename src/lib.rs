@@ -18,6 +18,7 @@ pub mod config;
 #[cfg(unix)]
 pub mod daemon;
 pub mod db;
+pub mod decision;
 pub mod embed;
 pub mod git;
 pub mod hooks;

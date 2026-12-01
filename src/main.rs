@@ -43,6 +43,9 @@ ENV:
   CAIRN_EMBED_URL     OpenAI-compatible embeddings endpoint (http)
   CAIRN_EMBED_API_KEY Bearer token for the endpoint (http)
   CAIRN_MIN_SIM       Minimum cosine similarity for semantic hits (default 0.3)
+  CAIRN_DECISION_URL  Optional Jev-style top-three decision endpoint
+  CAIRN_DECISION_MIN_CONFIDENCE  Promotion threshold (default 0.5)
+  CAIRN_DECISION_TIMEOUT_MS      Request timeout (default 750)
   CAIRN_NUDGE=1       Enable the Stop-hook reminder to save findings
   CAIRN_BACKUP=off    Disable automatic hourly backups
   CAIRN_BACKUP_DIR    Backup folder (default ~/.local/share/cairn/backups)

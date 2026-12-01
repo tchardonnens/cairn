@@ -43,6 +43,9 @@ pub fn socket_path() -> PathBuf {
         "CAIRN_EMBED_MODEL",
         "CAIRN_EMBED_URL",
         "CAIRN_MIN_SIM",
+        "CAIRN_DECISION_URL",
+        "CAIRN_DECISION_MIN_CONFIDENCE",
+        "CAIRN_DECISION_TIMEOUT_MS",
     ] {
         std::env::var(k).ok().hash(&mut h);
     }

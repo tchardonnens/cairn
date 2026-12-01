@@ -1046,16 +1046,30 @@ pub fn search(store: &Store, query: &str, o: &SearchOpts) -> Result<Hits> {
         }
     }
 
-    let (keyword_rank, semantic_rank) = rank_channels(
-        store,
-        f.channel_score.get("keyword"),
-        f.channel_score.get("semantic"),
-    )?;
     let mut seeds: Vec<(String, f64)> = f.score.into_iter().collect();
     recency_boost(store, &mut seeds)?;
     seeds.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     if o.mode == Mode::Hybrid && seeds.len() > 1 {
-        rerank_top_three(store, &keyword_rank, &semantic_rank, &mut seeds)?;
+        let local_fallback = match crate::decision::rerank(store, query, &seeds, &f.matched) {
+            crate::decision::Outcome::Disabled => true,
+            crate::decision::Outcome::Keep => false,
+            crate::decision::Outcome::Promote(id) => {
+                promote_top_three(&mut seeds, &id);
+                false
+            }
+            crate::decision::Outcome::Failed(why) => {
+                crate::log(format_args!("{why}; using local ranking"));
+                true
+            }
+        };
+        if local_fallback {
+            let (keyword_rank, semantic_rank) = rank_channels(
+                store,
+                f.channel_score.get("keyword"),
+                f.channel_score.get("semantic"),
+            )?;
+            rerank_top_three(store, &keyword_rank, &semantic_rank, &mut seeds)?;
+        }
     }
     seeds.truncate(o.limit);
     let mut matched = f.matched;
@@ -1097,6 +1111,17 @@ pub fn search(store: &Store, query: &str, o: &SearchOpts) -> Result<Hits> {
         fact_scores,
         relation_edges: HashMap::new(),
     })
+}
+
+fn promote_top_three(seeds: &mut [(String, f64)], id: &str) {
+    let Some(position) = seeds
+        .iter()
+        .take(3)
+        .position(|(candidate, _)| candidate == id)
+    else {
+        return;
+    };
+    seeds[..=position].rotate_right(1);
 }
 
 fn rank_channels(
