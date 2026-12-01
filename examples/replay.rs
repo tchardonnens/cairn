@@ -13,12 +13,17 @@
 //! Defaults: $CAIRN_DB and ~/.codex/sessions. Embeddings follow CAIRN_EMBED (default local).
 //! `REPLAY_SAMPLE=K` replays only K recalls, spread evenly over time.
 //! `REPLAY_SESSIONS=N` replays only N sessions (with gold in this graph), spread evenly over time.
+//! Results are split into `exact_lookup`, `filter_listing`, and `free_text` calls.
+//! `REPLAY_TEXT=1` is kept as an alias for `REPLAY_CATEGORY=free_text`. With `REPLAY_RANK`,
+//! `REPLAY_NEGATIVES=path.jsonl` writes top wrong search candidates for reranker work. Gold is
+//! a next-write proxy from agent sessions, not human-judged relevance.
 
 use cairn::embed::{EmbedHandle, Embedder};
 use cairn::mcp::call_tool;
 use cairn::store::Store;
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 /// Every replayed recall rebuilds the graph and re-embeds it; most texts repeat, so
@@ -60,6 +65,113 @@ struct Recall {
     session: usize,
     args: Value,
     gold: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Category {
+    Lookup,
+    Listing,
+    Search,
+}
+
+impl Category {
+    const ALL: [Self; 3] = [Self::Lookup, Self::Listing, Self::Search];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Lookup => "exact_lookup",
+            Self::Listing => "filter_listing",
+            Self::Search => "free_text",
+        }
+    }
+}
+
+fn category(query: &str, resolves_directly: bool, exact_mode: bool) -> Category {
+    if query.is_empty() {
+        Category::Listing
+    } else if resolves_directly && !query.contains(char::is_whitespace) && !exact_mode {
+        Category::Lookup
+    } else {
+        Category::Search
+    }
+}
+
+fn parse_category_filter(value: &str) -> Result<Category, String> {
+    Category::ALL
+        .into_iter()
+        .find(|category| category.as_str() == value)
+        .ok_or_else(|| {
+            format!(
+                "invalid REPLAY_CATEGORY {value:?}; expected one of: exact_lookup, filter_listing, free_text"
+            )
+        })
+}
+
+fn replay_query(args: &Value) -> Result<&str, ()> {
+    match args.get("query") {
+        None | Some(Value::Null) => Ok(""),
+        Some(Value::String(query)) => Ok(query.trim()),
+        Some(_) => Err(()),
+    }
+}
+
+fn lookup_reference(query: &str) -> &str {
+    query.trim_matches('"')
+}
+
+#[derive(Default)]
+struct RecallStats {
+    cases: usize,
+    any_hit: usize,
+    gold_found: usize,
+    gold_total: usize,
+    output_chars: usize,
+}
+
+#[derive(Default)]
+struct RankStats {
+    cases: usize,
+    gold_total: usize,
+    at_k: [usize; 5],
+    success_at_k: [usize; 3],
+    mrr: f64,
+    buckets: [usize; 5],
+    render_checks: usize,
+    first_relevant_rendered: usize,
+}
+
+impl RankStats {
+    fn record_ranking(
+        &mut self,
+        seeds: &[(String, f64)],
+        gold: &BTreeSet<String>,
+    ) -> Option<usize> {
+        const RECALL_KS: [usize; 5] = [1, 3, 6, 12, 25];
+        const SUCCESS_KS: [usize; 3] = [1, 3, 6];
+
+        self.cases += 1;
+        self.gold_total += gold.len();
+        for (rank, (id, _)) in seeds.iter().enumerate() {
+            if gold.contains(id) {
+                for (i, k) in RECALL_KS.iter().enumerate() {
+                    self.at_k[i] += (rank < *k) as usize;
+                }
+            }
+        }
+        let first = seeds.iter().position(|(id, _)| gold.contains(id));
+        for (i, k) in SUCCESS_KS.iter().enumerate() {
+            self.success_at_k[i] += first.is_some_and(|rank| rank < *k) as usize;
+        }
+        if let Some(rank) = first {
+            self.mrr += 1.0 / (rank + 1) as f64;
+        }
+        first
+    }
+
+    fn record_render(&mut self, rendered: bool) {
+        self.render_checks += 1;
+        self.first_relevant_rendered += rendered as usize;
+    }
 }
 
 /// "2026-11-03T14:15:19.700Z" -> unix seconds.
@@ -158,6 +270,15 @@ fn shown(out: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// Entity ids that received a full recall block, excluding relation mentions and overflow index rows.
+fn rendered_blocks(out: &str) -> BTreeSet<String> {
+    out.lines()
+        .filter(|line| line.starts_with("### ") || line.starts_with("#### "))
+        .filter_map(|line| line.split('`').nth(1))
+        .map(str::to_string)
+        .collect()
+}
+
 /// Entities one relation away from any of `ids`, excluding `ids` themselves.
 fn neighbors<'a>(store: &Store, ids: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
     let ids: BTreeSet<&str> = ids.collect();
@@ -197,6 +318,18 @@ fn progress(done: usize, total: usize, started: std::time::Instant) {
 }
 
 fn main() {
+    let category_filter = match std::env::var("REPLAY_CATEGORY") {
+        Ok(value) => {
+            Some(parse_category_filter(&value).unwrap_or_else(|message| panic!("{message}")))
+        }
+        Err(std::env::VarError::NotPresent) if std::env::var_os("REPLAY_TEXT").is_some() => {
+            Some(Category::Search)
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => panic!(
+            "invalid REPLAY_CATEGORY: value is not valid UTF-8; expected one of: exact_lookup, filter_listing, free_text"
+        ),
+    };
     let mut argv = std::env::args().skip(1);
     let db = argv
         .next()
@@ -235,6 +368,8 @@ fn main() {
         }
     }
 
+    files.sort();
+
     // A model that failed to load would silently score as keyword-only search.
     let embed = match cairn::embed::from_env().expect("embedder failed to load") {
         Some(e) => EmbedHandle::ready(std::sync::Arc::new(Cached {
@@ -248,17 +383,20 @@ fn main() {
         .split(',')
         .map(str::to_string)
         .collect();
-    // per mode: (cases, any-hit, gold found, gold total, output chars)
-    let mut tot: HashMap<String, (usize, usize, usize, usize, usize)> = HashMap::new();
-    let (mut skipped_since, mut skipped_no_gold) = (0, 0);
+    // Keep the legacy aggregate while making category-specific results the default view.
+    let mut tot: HashMap<String, RecallStats> = HashMap::new();
+    let mut by_category: BTreeMap<(Category, String), RecallStats> = BTreeMap::new();
+    let (mut skipped_since, mut skipped_no_gold, mut skipped_malformed) = (0, 0, 0);
     const KS: [usize; 5] = [1, 3, 6, 12, 25];
     let rank_only = std::env::var_os("REPLAY_RANK").is_some();
     let whole_session = std::env::var("REPLAY_GOLD").is_ok_and(|v| v == "session");
     // Needed entities per bucket: top 25, ranked out, 1 hop, 2 hops, unreached.
     const BUCKETS: [&str; 5] = ["top 25", "ranked out", "1 hop", "2 hops", "unreached"];
-    let mut buckets = [0usize; 5];
-    let text_only = std::env::var_os("REPLAY_TEXT").is_some();
-    let (mut ranked, mut gold_total, mut at_k, mut mrr) = (0usize, 0usize, [0usize; 5], 0.0f64);
+    let mut rank_total = RankStats::default();
+    let mut rank_stats: BTreeMap<Category, RankStats> = BTreeMap::new();
+    let mut negatives = std::env::var_os("REPLAY_NEGATIVES").map(|path| {
+        BufWriter::new(std::fs::File::create(path).expect("create REPLAY_NEGATIVES file"))
+    });
     let mut cases: Vec<Recall> = Vec::new();
     let known: BTreeSet<String> = src
         .prepare("SELECT id FROM nodes UNION SELECT alias FROM aliases")
@@ -335,11 +473,17 @@ fn main() {
                 skipped_no_gold += 1;
                 continue;
             }
-            let q = r.args["query"].as_str().unwrap_or("").trim();
-            if text_only
-                && (q.is_empty() || store.resolve(q.trim_matches('"')).ok().flatten().is_some())
-            {
-                continue; // a lookup or a listing, not a search: ranking doesn't apply
+            let Ok(q) = replay_query(&r.args) else {
+                skipped_malformed += 1;
+                continue;
+            };
+            let category = category(
+                q,
+                !q.is_empty() && store.resolve(lookup_reference(q)).ok().flatten().is_some(),
+                r.args["mode"] == "exact",
+            );
+            if category_filter.is_some_and(|wanted| wanted != category) {
+                continue;
             }
             store.embed_pending().unwrap();
             if rank_only {
@@ -362,17 +506,9 @@ fn main() {
                 ) else {
                     continue;
                 };
-                ranked += 1;
-                gold_total += gold.len();
-                for (i, (id, _)) in hits.seeds.iter().enumerate() {
-                    if gold.contains(id) {
-                        for (j, k) in KS.iter().enumerate() {
-                            if i < *k {
-                                at_k[j] += 1;
-                            }
-                        }
-                    }
-                }
+                let stats = rank_stats.entry(category).or_default();
+                let first = stats.record_ranking(&hits.seeds, &gold);
+                rank_total.record_ranking(&hits.seeds, &gold);
                 let got: BTreeSet<&String> = hits.seeds.iter().map(|(id, _)| id).collect();
                 let hop1 = neighbors(&store, got.iter().map(|s| s.as_str()));
                 let hop2 = neighbors(&store, hop1.iter().map(String::as_str));
@@ -389,7 +525,8 @@ fn main() {
                     } else {
                         4
                     };
-                    buckets[b] += 1;
+                    stats.buckets[b] += 1;
+                    rank_total.buckets[b] += 1;
                     if b > 0 {
                         let via = hits.via.get(g).map(|v| v.join("+")).unwrap_or_default();
                         miss.push(format!(
@@ -409,7 +546,6 @@ fn main() {
                         miss.join(", ")
                     );
                 }
-                let first = hits.seeds.iter().position(|(id, _)| gold.contains(id));
                 if std::env::var_os("REPLAY_SHOW_TOP").is_some() && first.is_none_or(|i| i >= 6) {
                     let top: Vec<String> = hits
                         .seeds
@@ -423,8 +559,56 @@ fn main() {
                     let at = first.map_or("not in top 25".into(), |i| format!("rank {}", i + 1));
                     println!("TOP q={q:?} gold {gold:?} {at}\n    {}", top.join("\n    "));
                 }
-                if let Some(i) = first {
-                    mrr += 1.0 / (i + 1) as f64;
+                if category == Category::Search
+                    && let Some(writer) = negatives.as_mut()
+                {
+                    let candidates: Vec<Value> = hits
+                        .seeds
+                        .iter()
+                        .enumerate()
+                        .map(|(rank, (id, score))| {
+                            json!({
+                                "rank": rank + 1,
+                                "id": id,
+                                "score": score,
+                                "via": hits.via.get(id).cloned().unwrap_or_default(),
+                                "relevant": gold.contains(id),
+                            })
+                        })
+                        .collect();
+                    serde_json::to_writer(
+                        &mut *writer,
+                        &json!({
+                            "schema_version": 1,
+                            "category": category.as_str(),
+                            "timestamp": r.t,
+                            "session": r.session,
+                            "query": q,
+                            "filter": r.args.get("filter").cloned().unwrap_or(json!({})),
+                            "gold": gold,
+                            "first_gold_rank": first.map(|i| i + 1),
+                            "candidates": candidates,
+                        }),
+                    )
+                    .unwrap();
+                    writeln!(writer).unwrap();
+                }
+                if let Some(rank) = first {
+                    let first_relevant = &hits.seeds[rank].0;
+                    let mut render_args = r.args.clone();
+                    {
+                        let options = render_args
+                            .as_object_mut()
+                            .expect("recorded recall arguments must be an object");
+                        options.insert("mode".into(), json!("hybrid"));
+                        for option in ["limit", "depth", "budget_tokens", "case_sensitive"] {
+                            options.remove(option);
+                        }
+                    }
+                    let rendered = call_tool(&mut store, "recall", &render_args)
+                        .is_ok_and(|out| rendered_blocks(&out).contains(first_relevant));
+                    stats.record_render(rendered);
+                    rank_total.record_render(rendered);
                 }
                 continue;
             }
@@ -443,12 +627,16 @@ fn main() {
                 let out = call_tool(&mut store, "recall", &args).unwrap_or_default();
                 let ids = shown(&out);
                 let found = gold.iter().filter(|g| ids.contains(*g)).count();
-                let e = tot.entry(mode.clone()).or_default();
-                e.0 += 1;
-                e.1 += (found > 0) as usize;
-                e.2 += found;
-                e.3 += gold.len();
-                e.4 += out.len();
+                for e in [
+                    tot.entry(mode.clone()).or_default(),
+                    by_category.entry((category, mode.clone())).or_default(),
+                ] {
+                    e.cases += 1;
+                    e.any_hit += (found > 0) as usize;
+                    e.gold_found += found;
+                    e.gold_total += gold.len();
+                    e.output_chars += out.len();
+                }
             }
         }
     }
@@ -456,7 +644,7 @@ fn main() {
     eprintln!();
     println!("replayed {total} of {all_cases} recalls");
     println!(
-        "{} session files; gold = writes {}; skipped {skipped_since} recalls with `since`, {skipped_no_gold} with no pre-existing written entity",
+        "{} session files; gold = writes {}; skipped {skipped_since} recalls with `since`, {skipped_no_gold} with no pre-existing written entity, {skipped_malformed} with malformed query",
         files.len(),
         if whole_session {
             "for the rest of the session"
@@ -464,34 +652,297 @@ fn main() {
             "before the next recall"
         }
     );
+    println!("gold labels are a next-write proxy, not human-judged relevance");
     if rank_only {
-        let r: Vec<String> = KS
+        flush_negatives(negatives.as_mut()).expect("flush REPLAY_NEGATIVES file");
+        let recall: Vec<String> = KS
             .iter()
-            .zip(at_k)
-            .map(|(k, n)| format!("R@{k} {:.1}%", 100.0 * n as f64 / gold_total.max(1) as f64))
+            .zip(rank_total.at_k)
+            .map(|(k, n)| {
+                format!(
+                    "R@{k} {:.1}%",
+                    100.0 * n as f64 / rank_total.gold_total.max(1) as f64
+                )
+            })
             .collect();
         println!(
-            "{ranked} cases  {}  MRR {:.3}",
-            r.join("  "),
-            mrr / ranked.max(1) as f64
+            "{} cases  {}  MRR {:.3}",
+            rank_total.cases,
+            recall.join("  "),
+            rank_total.mrr / rank_total.cases.max(1) as f64
         );
-        let b: Vec<String> = BUCKETS
+        print_rank_semantics(&rank_total);
+        let buckets: Vec<String> = BUCKETS
             .iter()
-            .zip(buckets)
-            .map(|(name, n)| format!("{name} {:.1}%", 100.0 * n as f64 / gold_total.max(1) as f64))
+            .zip(rank_total.buckets)
+            .map(|(name, n)| {
+                format!(
+                    "{name} {:.1}%",
+                    100.0 * n as f64 / rank_total.gold_total.max(1) as f64
+                )
+            })
             .collect();
-        println!("needed entities: {}", b.join("  "));
+        println!("needed entities: {}", buckets.join("  "));
+        for category in Category::ALL {
+            let Some(stats) = rank_category_stats(&rank_stats, category) else {
+                continue;
+            };
+            let recall: Vec<String> = KS
+                .iter()
+                .zip(stats.at_k)
+                .map(|(k, n)| {
+                    format!(
+                        "R@{k} {:.1}%",
+                        100.0 * n as f64 / stats.gold_total.max(1) as f64
+                    )
+                })
+                .collect();
+            println!(
+                "{}: {} cases  {}  MRR {:.3}",
+                category.as_str(),
+                stats.cases,
+                recall.join("  "),
+                stats.mrr / stats.cases.max(1) as f64
+            );
+            print_rank_semantics(stats);
+            let buckets: Vec<String> = BUCKETS
+                .iter()
+                .zip(stats.buckets)
+                .map(|(name, n)| {
+                    format!(
+                        "{name} {:.1}%",
+                        100.0 * n as f64 / stats.gold_total.max(1) as f64
+                    )
+                })
+                .collect();
+            println!(
+                "{} needed entities: {}",
+                category.as_str(),
+                buckets.join("  ")
+            );
+        }
         return;
     }
-    println!("mode      cases  hit@any  entity recall  avg tokens");
-    for mode in &modes {
-        let (n, hit, found, all, chars) = tot.get(mode).copied().unwrap_or_default();
+    print_recall_stats(None, &modes, |mode| tot.get(mode));
+    for category in Category::ALL {
+        if !has_recall_category(&by_category, category) {
+            continue;
+        }
+        print_recall_stats(Some(category.as_str()), &modes, |mode| {
+            by_category.get(&(category, mode.to_string()))
+        });
+    }
+}
+
+fn flush_negatives(writer: Option<&mut impl Write>) -> std::io::Result<()> {
+    writer.map_or(Ok(()), Write::flush)
+}
+
+fn rank_category_stats(
+    stats: &BTreeMap<Category, RankStats>,
+    category: Category,
+) -> Option<&RankStats> {
+    stats.get(&category).filter(|stats| stats.cases > 0)
+}
+
+fn has_recall_category(
+    stats: &BTreeMap<(Category, String), RecallStats>,
+    category: Category,
+) -> bool {
+    stats
+        .iter()
+        .any(|((found, _), stats)| *found == category && stats.cases > 0)
+}
+
+fn print_rank_semantics(stats: &RankStats) {
+    const SUCCESS_KS: [usize; 3] = [1, 3, 6];
+    let success: Vec<String> = SUCCESS_KS
+        .iter()
+        .zip(stats.success_at_k)
+        .map(|(k, n)| {
+            format!(
+                "Success@{k} {:.1}%",
+                100.0 * n as f64 / stats.cases.max(1) as f64
+            )
+        })
+        .collect();
+    println!("query success: {}", success.join("  "));
+    println!(
+        "entity R@1 ceiling {:.1}% ({} rank-1 slots / {} next-write gold entities)",
+        100.0 * stats.cases as f64 / stats.gold_total.max(1) as f64,
+        stats.cases,
+        stats.gold_total
+    );
+    println!(
+        "first relevant entity rendered as a full block with default recall options: {:.1}% ({}/{} queries with a top-25 relevant candidate)",
+        100.0 * stats.first_relevant_rendered as f64 / stats.render_checks.max(1) as f64,
+        stats.first_relevant_rendered,
+        stats.render_checks
+    );
+}
+
+fn print_recall_stats<'a>(
+    category: Option<&str>,
+    modes: &[String],
+    get: impl Fn(&str) -> Option<&'a RecallStats>,
+) {
+    match category {
+        None => println!("mode      cases  hit@any  entity recall  avg tokens"),
+        Some(category) => {
+            println!("{category}");
+            println!("category/mode            cases  hit@any  entity recall  avg tokens");
+        }
+    }
+    for mode in modes {
+        let (n, any_hit, gold_found, gold_total, output_chars) = get(mode)
+            .map(|stats| {
+                (
+                    stats.cases,
+                    stats.any_hit,
+                    stats.gold_found,
+                    stats.gold_total,
+                    stats.output_chars,
+                )
+            })
+            .unwrap_or_default();
         let n1 = n.max(1) as f64;
-        println!(
-            "{mode:<9} {n:>5}  {:>6.1}%  {:>12.1}%  {:>10.0}",
-            100.0 * hit as f64 / n1,
-            100.0 * found as f64 / all.max(1) as f64,
-            chars as f64 / 4.0 / n1
+        if let Some(category) = category {
+            println!(
+                "{category}/{mode:<15} {n:>5}  {:>6.1}%  {:>12.1}%  {:>10.0}",
+                100.0 * any_hit as f64 / n1,
+                100.0 * gold_found as f64 / gold_total.max(1) as f64,
+                output_chars as f64 / 4.0 / n1
+            );
+        } else {
+            println!(
+                "{mode:<9} {n:>5}  {:>6.1}%  {:>12.1}%  {:>10.0}",
+                100.0 * any_hit as f64 / n1,
+                100.0 * gold_found as f64 / gold_total.max(1) as f64,
+                output_chars as f64 / 4.0 / n1
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn separates_replay_categories() {
+        assert_eq!(category("", false, false), Category::Listing);
+        assert_eq!(category("project:cairn", true, false), Category::Lookup);
+        assert_eq!(category("Cairn project", true, false), Category::Search);
+        assert_eq!(category("project:cairn", true, true), Category::Search);
+        assert_eq!(
+            category("cairn ranking quality", false, false),
+            Category::Search
         );
+        assert_eq!(replay_query(&json!({"filter": {"type": "focus"}})), Ok(""));
+        assert_eq!(replay_query(&json!({"query": 3})), Err(()));
+        let padded = json!({"query": " project:cairn "});
+        let padded = replay_query(&padded).unwrap();
+        assert_eq!(padded, "project:cairn");
+        assert_eq!(category(padded, true, false), Category::Lookup);
+        let whitespace = json!({"query": "  "});
+        let whitespace = replay_query(&whitespace).unwrap();
+        assert_eq!(whitespace, "");
+        assert_eq!(category(whitespace, false, false), Category::Listing);
+        assert_eq!(lookup_reference("\"project:cairn\""), "project:cairn");
+        assert_eq!(lookup_reference("\"\"project:cairn\"\""), "project:cairn");
+        assert_eq!(parse_category_filter("exact_lookup"), Ok(Category::Lookup));
+        assert_eq!(
+            parse_category_filter("filter_listing"),
+            Ok(Category::Listing)
+        );
+        assert_eq!(parse_category_filter("free_text"), Ok(Category::Search));
+        assert_eq!(
+            parse_category_filter("search"),
+            Err("invalid REPLAY_CATEGORY \"search\"; expected one of: exact_lookup, filter_listing, free_text".into())
+        );
+    }
+
+    #[test]
+    fn surfaces_negative_export_flush_errors() {
+        struct FailingWriter;
+        impl Write for FailingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("disk full"))
+            }
+        }
+
+        let error = flush_negatives(Some(&mut FailingWriter)).unwrap_err();
+        assert_eq!(error.to_string(), "disk full");
+    }
+
+    #[test]
+    fn omits_categories_without_cases() {
+        let mut rank = BTreeMap::new();
+        rank.insert(Category::Search, RankStats::default());
+        assert!(rank_category_stats(&rank, Category::Search).is_none());
+        rank.get_mut(&Category::Search).unwrap().cases = 1;
+        assert!(rank_category_stats(&rank, Category::Search).is_some());
+
+        let mut recall = BTreeMap::new();
+        recall.insert((Category::Search, "hybrid".into()), RecallStats::default());
+        assert!(!has_recall_category(&recall, Category::Search));
+        recall
+            .get_mut(&(Category::Search, "hybrid".into()))
+            .unwrap()
+            .cases = 1;
+        assert!(has_recall_category(&recall, Category::Search));
+    }
+
+    #[test]
+    fn reports_query_success_separately_from_entity_recall() {
+        let gold = BTreeSet::from(["a".to_string(), "b".to_string()]);
+        let seeds = vec![
+            ("x".to_string(), 3.0),
+            ("a".to_string(), 2.0),
+            ("b".to_string(), 1.0),
+        ];
+        let mut stats = RankStats::default();
+
+        assert_eq!(stats.record_ranking(&seeds, &gold), Some(1));
+        assert_eq!(stats.cases, 1);
+        assert_eq!(stats.gold_total, 2);
+        assert_eq!(stats.at_k, [0, 2, 2, 2, 2]);
+        assert_eq!(stats.success_at_k, [0, 1, 1]);
+        assert_eq!(stats.mrr, 0.5);
+    }
+
+    #[test]
+    fn distinguishes_rendered_blocks_from_mentions_and_overflow_index_rows() {
+        let out = "### Alpha `project:alpha` · project\n\
+                   → depends_on → Beta `project:beta`\n\
+                   Also matching (recall by id for facts):\n\
+                   - Gamma `project:gamma` · project";
+
+        assert_eq!(
+            rendered_blocks(out),
+            BTreeSet::from(["project:alpha".into()])
+        );
+        assert_eq!(
+            shown(out),
+            BTreeSet::from([
+                "project:alpha".into(),
+                "project:beta".into(),
+                "project:gamma".into(),
+            ])
+        );
+    }
+
+    #[test]
+    fn records_default_budget_rendering_only_when_a_relevant_candidate_exists() {
+        let mut stats = RankStats::default();
+        stats.record_render(true);
+        stats.record_render(false);
+
+        assert_eq!(stats.render_checks, 2);
+        assert_eq!(stats.first_relevant_rendered, 1);
     }
 }

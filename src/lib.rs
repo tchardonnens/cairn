@@ -26,6 +26,7 @@ pub mod index;
 pub mod mcp;
 pub mod migrate;
 pub mod pr;
+pub mod relation_search;
 pub mod search;
 pub mod store;
 pub mod util;

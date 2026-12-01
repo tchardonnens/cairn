@@ -84,16 +84,20 @@ fn run() -> db::Result<ExitCode> {
     let rest = &args[args.len().min(1)..];
     match cmd {
         "serve" => {
+            #[cfg(unix)]
+            cairn::daemon::ensure_compatible()
+                .map_err(|why| -> Box<dyn std::error::Error + Send + Sync> { why.into() })?;
             // One shared daemon per machine; this process just relays stdio to it.
             // CAIRN_DAEMON=0 serves in-process, as does any failure to reach the daemon.
             #[cfg(unix)]
             if std::env::var("CAIRN_DAEMON").as_deref() != Ok("0") {
                 match cairn::daemon::connect() {
-                    Some(sock) => {
+                    Ok(Some(sock)) => {
                         cairn::daemon::relay(sock)?;
                         return Ok(ExitCode::SUCCESS);
                     }
-                    None => cairn::log(format_args!("daemon unreachable; serving in-process")),
+                    Ok(None) => cairn::log(format_args!("daemon unreachable; serving in-process")),
+                    Err(why) => return Err(why.into()),
                 }
             }
             // The model loads in the background right away; searches skip the semantic
@@ -257,6 +261,9 @@ fn flag_str(rest: &[String], name: &str) -> Option<String> {
 
 fn backfill_command(rest: &[String]) -> db::Result<ExitCode> {
     use cairn::migrate;
+    #[cfg(unix)]
+    cairn::daemon::ensure_compatible()
+        .map_err(|why| -> Box<dyn std::error::Error + Send + Sync> { why.into() })?;
     let conn = db::open(&db::resolve_db_path(None))?;
     let arg = |i: usize| {
         rest.get(i)

@@ -2,12 +2,12 @@
 //! tiny synthetic model), metadata filters, fusion, and index maintenance.
 
 use cairn::db;
-use cairn::embed::{EmbedHandle, Hash, Model2Vec};
+use cairn::embed::{EmbedHandle, Embedder, Hash, Model2Vec};
 use cairn::search::{Filter, Mode, OneOrMany};
 use cairn::store::{RecallOpts, RememberIn, Store};
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 
 fn remember(s: &mut Store, v: serde_json::Value) {
     let input: RememberIn = serde_json::from_value(v).unwrap();
@@ -95,12 +95,12 @@ fn exact_mode_matches_literals_only() {
             .contains("Auth service")
     );
 
-    // Punctuation and paths are literal, not query syntax.
+    // Punctuation and source paths are literal, not query syntax.
+    let path = s.recall("src/auth/refresh.rs", opts(Mode::Exact)).unwrap();
+    assert!(first_entity(&path).contains("Auth service"), "{path}");
     assert!(
-        s.recall("src/auth/refresh.rs", opts(Mode::Exact))
-            .unwrap()
-            .starts_with("No exact match"),
-        "sources are metadata, not text: use filter.source"
+        path.contains("Refresh tokens rotate on every use"),
+        "{path}"
     );
     assert!(
         s.recall("Ed25519", opts(Mode::Exact))
@@ -121,6 +121,87 @@ fn exact_mode_matches_literals_only() {
 
     // Exact id lookup.
     assert!(first_entity(&s.recall("db:users", opts(Mode::Exact)).unwrap()).contains("Users DB"));
+}
+
+#[test]
+fn observation_sources_are_searchable_without_changing_fact_text() {
+    let mut s = store();
+    seed(&mut s);
+    remember(
+        &mut s,
+        json!({"observations": [{
+            "entity": "svc:billing",
+            "text": "Payment provider setup is documented externally",
+            "source": "https://user:pass@docs.example.com/payments/setup?token=secret#private"
+        }]}),
+    );
+
+    for (query, mode, expected) in [
+        ("src/auth/refresh.rs", Mode::Exact, "Auth service"),
+        ("src/auth/refresh.rs", Mode::Keyword, "Auth service"),
+        (
+            "https://docs.example.com/payments/setup",
+            Mode::Exact,
+            "Billing",
+        ),
+    ] {
+        let out = s.recall(query, opts(mode)).unwrap();
+        assert!(first_entity(&out).contains(expected), "{query}: {out}");
+    }
+
+    let (id, text, body): (i64, String, String) = s
+        .conn
+        .query_row(
+            "SELECT o.id, o.text, f.body FROM observations o JOIN fts f ON f.rowid = o.id * 2 + 1
+             WHERE o.source = 'src/auth/refresh.rs:40'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(text, "Refresh tokens rotate on every use");
+    assert_eq!(body, format!("{text}\nsrc/auth/refresh.rs:40"));
+    let semantic = cairn::embed::embed_text(&s.conn, id * 2 + 1)
+        .unwrap()
+        .unwrap();
+    assert!(
+        semantic.contains("Source: src/auth/refresh.rs:40"),
+        "{semantic}"
+    );
+    let (url_rowid, url_body): (i64, String) = s
+        .conn
+        .query_row(
+            "SELECT o.id * 2 + 1, f.body FROM observations o JOIN fts f ON f.rowid = o.id * 2 + 1
+             WHERE o.source LIKE 'https://user:pass@docs.example.com/%'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(url_body.contains("https://docs.example.com/payments/setup"));
+    for secret in ["user", "pass", "token", "secret", "private"] {
+        assert!(
+            !url_body.contains(secret),
+            "{secret} leaked into {url_body}"
+        );
+    }
+    let semantic = cairn::embed::embed_text(&s.conn, url_rowid)
+        .unwrap()
+        .unwrap();
+    for secret in ["user", "pass", "token", "secret", "private"] {
+        assert!(
+            !semantic.contains(secret),
+            "{secret} leaked into {semantic}"
+        );
+    }
+
+    let s = s.with_embedder(EmbedHandle::ready(Arc::new(Hash::new(256))));
+    s.embed_pending().unwrap();
+    let out = s
+        .recall(
+            "https://docs.example.com/payments/setup",
+            opts(Mode::Semantic),
+        )
+        .unwrap();
+    assert!(first_entity(&out).contains("Billing"), "{out}");
 }
 
 #[test]
@@ -484,6 +565,366 @@ fn semantic_finds_paraphrases_keyword_cannot() {
 }
 
 #[test]
+fn observation_semantic_text_has_entity_context_without_bm25_pollution() {
+    let mut s = store();
+    remember(
+        &mut s,
+        json!({
+            "entities": [{
+                "id": "svc:auth",
+                "name": "Auth service",
+                "type": "service",
+                "summary": "Issues and refreshes session tokens"
+            }],
+            "observations": [{"entity": "svc:auth", "text": "Rotates on every use"}]
+        }),
+    );
+    let id: i64 = s
+        .conn
+        .query_row(
+            "SELECT id FROM observations WHERE node_id = 'svc:auth'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let rowid = id * 2 + 1;
+    let semantic = cairn::embed::embed_text(&s.conn, rowid).unwrap().unwrap();
+    for expected in [
+        "svc:auth",
+        "Auth service",
+        "service",
+        "Issues and refreshes session tokens",
+        "Rotates on every use",
+    ] {
+        assert!(
+            semantic.contains(expected),
+            "missing {expected:?}: {semantic}"
+        );
+    }
+    let bm25: String = s
+        .conn
+        .query_row("SELECT body FROM fts WHERE rowid = ?1", [rowid], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(bm25, "Rotates on every use");
+}
+
+#[test]
+fn entity_metadata_updates_reembed_observations() {
+    let mut s = store().with_embedder(EmbedHandle::ready(Arc::new(Hash::new(256))));
+    remember(
+        &mut s,
+        json!({
+            "entities": [{
+                "id": "svc:auth",
+                "name": "Old name",
+                "type": "service",
+                "summary": "Old summary"
+            }],
+            "observations": [
+                {"entity": "svc:auth", "text": "Rotates on every use"},
+                {"entity": "svc:auth", "text": "Expires after thirty days"}
+            ]
+        }),
+    );
+    assert_eq!(s.embed_pending().unwrap(), 3);
+    let before: Vec<(i64, Vec<u8>)> = s
+        .conn
+        .prepare(
+            "SELECT o.id * 2 + 1, v.data FROM observations o JOIN vecs v ON v.rowid = o.id * 2 + 1
+             WHERE o.node_id = 'svc:auth' ORDER BY o.id",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+
+    remember(
+        &mut s,
+        json!({"entities": [{
+            "id": "svc:auth",
+            "name": "Identity gateway",
+            "type": "security_service",
+            "summary": "Manages session credentials"
+        }]}),
+    );
+    assert_eq!(
+        s.embed_pending().unwrap(),
+        3,
+        "entity and both observations"
+    );
+    for (rowid, old_vector) in before {
+        let semantic = cairn::embed::embed_text(&s.conn, rowid).unwrap().unwrap();
+        assert!(semantic.contains("Identity gateway"), "{semantic}");
+        assert!(semantic.contains("security_service"), "{semantic}");
+        assert!(
+            semantic.contains("Manages session credentials"),
+            "{semantic}"
+        );
+        let new_vector: Vec<u8> = s
+            .conn
+            .query_row("SELECT data FROM vecs WHERE rowid = ?1", [rowid], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_ne!(old_vector, new_vector, "observation was not re-embedded");
+    }
+    remember(
+        &mut s,
+        json!({"entities": [{
+            "id": "svc:auth",
+            "name": "Identity gateway",
+            "type": "security_service",
+            "summary": "Manages session credentials"
+        }]}),
+    );
+    assert_eq!(
+        s.embed_pending().unwrap(),
+        0,
+        "unchanged context stays embedded"
+    );
+}
+
+#[test]
+fn alias_only_update_keeps_observation_vectors() {
+    let mut s = store().with_embedder(EmbedHandle::ready(Arc::new(Hash::new(64))));
+    remember(
+        &mut s,
+        json!({
+            "entities": [{"id": "svc:auth", "name": "Auth", "summary": "Tokens"}],
+            "observations": [{"entity": "svc:auth", "text": "Rotates on every use"}]
+        }),
+    );
+    assert_eq!(s.embed_pending().unwrap(), 2);
+    let rowid: i64 = s
+        .conn
+        .query_row(
+            "SELECT id * 2 + 1 FROM observations WHERE node_id = 'svc:auth'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let before: Vec<u8> = s
+        .conn
+        .query_row("SELECT data FROM vecs WHERE rowid = ?1", [rowid], |r| {
+            r.get(0)
+        })
+        .unwrap();
+
+    remember(
+        &mut s,
+        json!({"entities": [{"id": "svc:auth", "aliases": ["login"]}]}),
+    );
+    assert_eq!(s.embed_pending().unwrap(), 1, "only the entity row changed");
+    let after: Vec<u8> = s
+        .conn
+        .query_row("SELECT data FROM vecs WHERE rowid = ?1", [rowid], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(after, before, "alias is absent from observation context");
+}
+
+struct BlockingEmbedder {
+    entered: Arc<Barrier>,
+    release: Arc<Barrier>,
+    inner: Hash,
+}
+
+impl Embedder for BlockingEmbedder {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    fn embed(&self, texts: &[String]) -> cairn::db::Result<Vec<Vec<f32>>> {
+        self.entered.wait();
+        self.release.wait();
+        self.inner.embed(texts)
+    }
+}
+
+#[test]
+fn stale_worker_does_not_delete_fresh_worker_vectors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("graph.db");
+    let mut writer = Store::new(db::open(&path).unwrap(), tmp.path().to_path_buf());
+    remember(
+        &mut writer,
+        json!({
+            "entities": [{"id": "svc:auth", "name": "Auth", "summary": "Old summary"}],
+            "observations": [{"entity": "svc:auth", "text": "Rotates tokens"}]
+        }),
+    );
+
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let slow = Store::new(db::open(&path).unwrap(), tmp.path().to_path_buf()).with_embedder(
+        EmbedHandle::ready(Arc::new(BlockingEmbedder {
+            entered: entered.clone(),
+            release: release.clone(),
+            inner: Hash::new(64),
+        })),
+    );
+    let slow_worker = std::thread::spawn(move || slow.embed_pending().unwrap());
+    entered.wait();
+
+    remember(
+        &mut writer,
+        json!({"entities": [{"id": "svc:auth", "summary": "New summary"}]}),
+    );
+    let fast = Store::new(db::open(&path).unwrap(), tmp.path().to_path_buf())
+        .with_embedder(EmbedHandle::ready(Arc::new(Hash::new(64))));
+    assert_eq!(fast.embed_pending().unwrap(), 2);
+    let fresh: Vec<(i64, Vec<u8>)> = fast
+        .conn
+        .prepare("SELECT rowid, data FROM vecs ORDER BY rowid")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+
+    release.wait();
+    assert_eq!(slow_worker.join().unwrap(), 2);
+    let after: Vec<(i64, Vec<u8>)> = writer
+        .conn
+        .prepare("SELECT rowid, data FROM vecs ORDER BY rowid")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(after, fresh, "stale worker must preserve newer vectors");
+    assert_eq!(
+        writer
+            .conn
+            .query_row("SELECT count(*) FROM pending", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn worker_keeps_queue_when_embedding_format_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("graph.db");
+    let mut writer = Store::new(db::open(&path).unwrap(), tmp.path().to_path_buf());
+    remember(
+        &mut writer,
+        json!({
+            "entities": [{"id": "svc:auth", "name": "Auth"}],
+            "observations": [{"entity": "svc:auth", "text": "Rotates tokens"}]
+        }),
+    );
+
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let slow = Store::new(db::open(&path).unwrap(), tmp.path().to_path_buf()).with_embedder(
+        EmbedHandle::ready(Arc::new(BlockingEmbedder {
+            entered: entered.clone(),
+            release: release.clone(),
+            inner: Hash::new(64),
+        })),
+    );
+    let worker = std::thread::spawn(move || slow.embed_pending());
+    entered.wait();
+
+    db::meta_set(&writer.conn, "embed_text_version", "newer").unwrap();
+    release.wait();
+    let err = worker.join().unwrap().unwrap_err().to_string();
+    assert!(err.contains("text format changed"), "{err}");
+    assert_eq!(
+        writer
+            .conn
+            .query_row("SELECT count(*) FROM pending", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2,
+        "the interrupted batch stays queued"
+    );
+    assert_eq!(
+        writer
+            .conn
+            .query_row("SELECT count(*) FROM vecs", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn gone_cleanup_preserves_recreated_observation_vector() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("graph.db");
+    let mut writer = Store::new(db::open(&path).unwrap(), tmp.path().to_path_buf());
+    remember(
+        &mut writer,
+        json!({
+            "entities": [{"id": "svc:auth", "name": "Auth"}],
+            "observations": [
+                {"entity": "svc:auth", "text": "Existing fact"},
+                {"entity": "svc:auth", "text": "Deleted fact"}
+            ]
+        }),
+    );
+    let reused_id: i64 = writer
+        .conn
+        .query_row("SELECT max(id) FROM observations", [], |r| r.get(0))
+        .unwrap();
+    writer
+        .conn
+        .execute("DELETE FROM observations WHERE id = ?1", [reused_id])
+        .unwrap();
+
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let slow = Store::new(db::open(&path).unwrap(), tmp.path().to_path_buf()).with_embedder(
+        EmbedHandle::ready(Arc::new(BlockingEmbedder {
+            entered: entered.clone(),
+            release: release.clone(),
+            inner: Hash::new(64),
+        })),
+    );
+    let slow_worker = std::thread::spawn(move || slow.embed_pending().unwrap());
+    entered.wait();
+
+    assert_eq!(
+        writer
+            .add_observation("svc:auth", "Recreated fact", None)
+            .unwrap(),
+        Some(reused_id),
+        "SQLite reuses the deleted highest observation id"
+    );
+    let fast = Store::new(db::open(&path).unwrap(), tmp.path().to_path_buf())
+        .with_embedder(EmbedHandle::ready(Arc::new(Hash::new(64))));
+    fast.embed_pending().unwrap();
+    let rowid = reused_id * 2 + 1;
+    let fresh: Vec<u8> = fast
+        .conn
+        .query_row("SELECT data FROM vecs WHERE rowid = ?1", [rowid], |r| {
+            r.get(0)
+        })
+        .unwrap();
+
+    release.wait();
+    slow_worker.join().unwrap();
+    let after: Vec<u8> = writer
+        .conn
+        .query_row("SELECT data FROM vecs WHERE rowid = ?1", [rowid], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(after, fresh, "gone cleanup must preserve the reused row");
+    assert_eq!(
+        writer
+            .conn
+            .query_row("SELECT count(*) FROM pending", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
 fn vectors_follow_writes() {
     let (mut s, _model) = semantic_store();
     seed(&mut s);
@@ -541,6 +982,14 @@ fn changing_model_reembeds_everything() {
     seed(&mut s);
     assert_eq!(s.embed_pending().unwrap(), 9);
     assert_eq!(s.embed_pending().unwrap(), 0, "nothing left");
+    s.conn
+        .execute("DELETE FROM meta WHERE key = 'embed_text_version'", [])
+        .unwrap();
+    assert_eq!(
+        s.embed_pending().unwrap(),
+        9,
+        "new semantic text format: all rows re-embedded"
+    );
     let s = s.with_embedder(EmbedHandle::ready(Arc::new(Hash::new(32))));
     assert_eq!(
         s.embed_pending().unwrap(),
@@ -610,6 +1059,36 @@ fn v1_databases_are_migrated() {
         .query_row("SELECT count(*) FROM pending", [], |r| r.get(0))
         .unwrap();
     assert_eq!(pending, 9, "everything queued for embedding");
+}
+
+#[test]
+fn existing_source_search_text_is_reindexed_on_recall() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("g.db");
+    {
+        let mut s = Store::new(db::open(&path).unwrap(), tmp.path().to_path_buf());
+        seed(&mut s);
+        let (id, text): (i64, String) = s
+            .conn
+            .query_row(
+                "SELECT id, text FROM observations WHERE source = 'src/auth/refresh.rs:40'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        cairn::index::index_row(&s.conn, id * 2 + 1, Some(&text)).unwrap();
+        s.conn
+            .execute("DELETE FROM meta WHERE key = 'search_text_version'", [])
+            .unwrap();
+    }
+
+    let s = Store::new(db::open(&path).unwrap(), tmp.path().to_path_buf());
+    let out = s.recall("src/auth/refresh.rs", opts(Mode::Exact)).unwrap();
+    assert!(first_entity(&out).contains("Auth service"), "{out}");
+    assert_eq!(
+        db::meta_get(&s.conn, "search_text_version").as_deref(),
+        Some("3")
+    );
 }
 
 #[test]

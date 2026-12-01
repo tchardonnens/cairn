@@ -1,8 +1,8 @@
 //! One shared server per machine. Hosts start `cairn serve` once per session over stdio;
 //! that process only relays bytes to a long-lived `cairn daemon` on a Unix socket, which
 //! holds the embedding model once and serves every session. The daemon exits after
-//! `IDLE` with no clients; a rebuilt binary gets a fresh socket name, so the old daemon
-//! drains and stops on its own.
+//! `IDLE` with no clients. A rebuilt binary gets a fresh socket name and refuses to run
+//! beside an older build, so incompatible index writers never share a graph.
 
 use crate::embed::EmbedHandle;
 use crate::mcp::{Server, serve_io};
@@ -18,16 +18,26 @@ use std::time::{Duration, Instant};
 
 const IDLE: Duration = Duration::from_secs(15 * 60);
 
-/// Socket for this binary and embedder: clients with a different build or model get
-/// their own daemon instead of sharing one that would behave differently.
+fn build_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        env!("CARGO_PKG_VERSION").hash(&mut h);
+        if let Ok(m) = std::env::current_exe().and_then(std::fs::metadata) {
+            m.modified().ok().hash(&mut h);
+            m.len().hash(&mut h);
+        }
+        format!("{:016x}", h.finish())
+    })
+}
+
+/// Socket for this binary and embedder. Different model settings may coexist, but
+/// different builds may not: their index formats can write incompatible rows.
 pub fn socket_path() -> PathBuf {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    env!("CARGO_PKG_VERSION").hash(&mut h);
-    if let Ok(m) = std::env::current_exe().and_then(std::fs::metadata) {
-        m.modified().ok().hash(&mut h);
-        m.len().hash(&mut h);
-    }
+    build_id().hash(&mut h);
     for k in [
         "CAIRN_EMBED",
         "CAIRN_EMBED_MODEL",
@@ -37,6 +47,45 @@ pub fn socket_path() -> PathBuf {
         std::env::var(k).ok().hash(&mut h);
     }
     crate::db::data_dir().join(format!("daemon-{:08x}.sock", h.finish() as u32))
+}
+
+fn incompatible_daemon(current: &Path) -> Option<PathBuf> {
+    let dir = current.parent()?;
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == current
+            || path.extension().and_then(|e| e.to_str()) != Some("sock")
+            || !path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("daemon-"))
+            || UnixStream::connect(&path).is_err()
+        {
+            continue;
+        }
+        let other = std::fs::read_to_string(path.with_extension("json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v["build_id"].as_str().map(str::to_owned));
+        if other.as_deref() != Some(build_id()) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn incompatible_message(path: &Path) -> String {
+    format!(
+        "an older cairn daemon is still running at {}; close sessions using it or wait for it to exit, then retry",
+        path.display()
+    )
+}
+
+/// Refuse any database access from this build while an older daemon can still write.
+pub fn ensure_compatible() -> Result<(), String> {
+    incompatible_daemon(&socket_path())
+        .map(|path| Err(incompatible_message(&path)))
+        .unwrap_or(Ok(()))
 }
 
 /// What the relay knows and the daemon can't: where this session's project is.
@@ -53,13 +102,17 @@ fn hello() -> Value {
     })
 }
 
-/// Connect to the daemon, starting it if needed. `None` when it can't be reached.
-pub fn connect() -> Option<UnixStream> {
+/// Connect to the daemon, starting it if needed. An incompatible build is a hard
+/// error: falling back in-process would recreate the same mixed-version corruption.
+pub fn connect() -> Result<Option<UnixStream>, String> {
     let sock = socket_path();
+    ensure_compatible()?;
     if let Ok(s) = UnixStream::connect(&sock) {
-        return Some(s);
+        return Ok(Some(s));
     }
-    let exe = std::env::current_exe().ok()?;
+    let Some(exe) = std::env::current_exe().ok() else {
+        return Ok(None);
+    };
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("daemon")
         .current_dir(crate::db::data_dir().parent().unwrap_or(Path::new("/")))
@@ -72,15 +125,20 @@ pub fn connect() -> Option<UnixStream> {
         .stderr(std::process::Stdio::null());
     use std::os::unix::process::CommandExt as _;
     cmd.process_group(0); // outlive this session's process group
-    cmd.spawn().ok()?;
+    if cmd.spawn().is_err() {
+        return Ok(None);
+    }
     let until = Instant::now() + Duration::from_secs(5);
     while Instant::now() < until {
         if let Ok(s) = UnixStream::connect(&sock) {
-            return Some(s);
+            return Ok(Some(s));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    None
+    if let Some(other) = incompatible_daemon(&sock) {
+        return Err(incompatible_message(&other));
+    }
+    Ok(None)
 }
 
 /// Id the relay gives the `initialize` it replays to a new daemon; its response is dropped.
@@ -232,17 +290,22 @@ fn forward_daemon(shared: &LinkRef, sock: UnixStream, generation: u64) {
 /// the host gets an error instead of waiting forever.
 fn reconnect(shared: &LinkRef, link: &mut Link) {
     link.sock = None;
-    if let Some(sock) = connect()
-        && attach(shared, link, sock).is_ok()
-    {
-        return;
-    }
+    let why = match connect() {
+        Ok(Some(sock)) => {
+            if attach(shared, link, sock).is_ok() {
+                return;
+            }
+            "cairn daemon unreachable".into()
+        }
+        Err(why) => why,
+        Ok(None) => "cairn daemon unreachable".into(),
+    };
     link.sock = None;
-    crate::log(format_args!("daemon unreachable"));
+    crate::log(format_args!("{why}"));
     let mut out = std::io::stdout().lock();
     for (id, _) in link.pending.drain() {
         let id: Value = serde_json::from_str(&id).unwrap_or(Value::Null);
-        let err = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "cairn daemon unreachable"}});
+        let err = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": why}});
         let _ = writeln!(out, "{err}");
     }
     let _ = out.flush();
@@ -256,6 +319,8 @@ struct Shared {
 
 pub fn run() -> std::io::Result<()> {
     let sock = socket_path();
+    ensure_compatible()
+        .map_err(|why| std::io::Error::new(std::io::ErrorKind::AlreadyExists, why))?;
     if UnixStream::connect(&sock).is_ok() {
         return Ok(()); // another daemon already serves this socket
     }
@@ -395,6 +460,7 @@ pub fn status_json(sessions: usize, graphs: &[PathBuf], embed: &EmbedHandle) -> 
     json!({
         "pid": std::process::id(),
         "version": env!("CARGO_PKG_VERSION"),
+        "build_id": build_id(),
         "exe": std::env::current_exe().ok(),
         "data_dir": crate::db::data_dir(),
         "sessions": sessions,
@@ -415,6 +481,33 @@ fn embedder_name(id: &str) -> &str {
         .map(|(_, m)| m)
         .or_else(|| id.split_once(':').map(|(_, m)| m))
         .unwrap_or(id)
+}
+
+#[test]
+fn detects_an_active_daemon_from_another_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let current = dir.path().join("daemon-current.sock");
+    let old = dir.path().join("daemon-old.sock");
+    let _listener = UnixListener::bind(&old).unwrap();
+    std::fs::write(old.with_extension("json"), r#"{"build_id":"old"}"#).unwrap();
+    assert_eq!(
+        incompatible_daemon(&current).as_deref(),
+        Some(old.as_path())
+    );
+}
+
+#[test]
+fn allows_an_active_daemon_from_the_same_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let current = dir.path().join("daemon-current.sock");
+    let other = dir.path().join("daemon-other-model.sock");
+    let _listener = UnixListener::bind(&other).unwrap();
+    std::fs::write(
+        other.with_extension("json"),
+        json!({"build_id": build_id()}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(incompatible_daemon(&current), None);
 }
 
 #[test]

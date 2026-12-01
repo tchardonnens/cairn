@@ -437,10 +437,14 @@ pub struct Hits {
     pub via: HashMap<String, Vec<&'static str>>,
     /// Which kinds of matching found each fact.
     pub fact_via: HashMap<i64, Vec<&'static str>>,
+    /// Per-fact fused evidence score, before facts are grouped into entity blocks.
+    pub fact_scores: HashMap<i64, f64>,
+    /// Structural edge that caused each relation-routed entity match.
+    pub relation_edges: HashMap<String, i64>,
 }
 
-/// Kinds of matching, in display order: id/alias/name lookup, literal text, words, meaning.
-pub const CHANNELS: [&str; 4] = ["id", "exact", "keyword", "semantic"];
+/// Kinds of matching, in display order: structural relation, id lookup, literal text, words, meaning.
+pub const CHANNELS: [&str; 5] = ["relation", "id", "exact", "keyword", "semantic"];
 
 fn note_channel(list: &mut Vec<&'static str>, ch: &'static str) {
     if !list.contains(&ch) {
@@ -708,6 +712,7 @@ struct Fusion<'a> {
     node_of: HashMap<i64, Option<String>>,
     via: HashMap<String, Vec<&'static str>>,
     fact_via: HashMap<i64, Vec<&'static str>>,
+    fact_score: HashMap<i64, f64>,
 }
 
 impl<'a> Fusion<'a> {
@@ -733,7 +738,8 @@ impl<'a> Fusion<'a> {
 
     /// Add one channel's ranked rows. Returns the number of entities it contributed.
     fn add(&mut self, rows: &[i64], weight: f64, channel: &'static str) -> Result<usize> {
-        let mut rank = 0usize;
+        let mut entity_rank = 0usize;
+        let mut row_rank = 0usize;
         let mut seen: HashSet<String> = HashSet::new();
         for &rowid in rows {
             if self.allowed.is_some_and(|a| !a.maybe_admits(rowid)) {
@@ -752,11 +758,13 @@ impl<'a> Fusion<'a> {
                     m.push(oid);
                 }
                 note_channel(self.fact_via.entry(oid).or_default(), channel);
+                *self.fact_score.entry(oid).or_insert(0.0) += weight / (RRF_K + row_rank as f64);
             }
+            row_rank += 1;
             note_channel(self.via.entry(node.clone()).or_default(), channel);
             if seen.insert(node.clone()) {
-                *self.score.entry(node).or_insert(0.0) += weight / (RRF_K + rank as f64);
-                rank += 1;
+                *self.score.entry(node).or_insert(0.0) += weight / (RRF_K + entity_rank as f64);
+                entity_rank += 1;
             }
         }
         Ok(seen.len())
@@ -792,6 +800,8 @@ pub fn search(store: &Store, query: &str, o: &SearchOpts) -> Result<Hits> {
                 only_matched_facts: o.filter.has_fact_filter(),
                 via: HashMap::new(),
                 fact_via: HashMap::new(),
+                fact_scores: HashMap::new(),
+                relation_edges: HashMap::new(),
             });
         }
     }
@@ -803,6 +813,57 @@ pub fn search(store: &Store, query: &str, o: &SearchOpts) -> Result<Hits> {
     } else {
         Some(build_allowed(store, o.filter)?)
     };
+
+    // A query that explicitly names a live relation and one endpoint is a graph
+    // lookup, not a fuzzy text search. Preserve edge direction and relation labels.
+    if o.mode == Mode::Hybrid {
+        let relation_hits = crate::relation_search::search(store, query, 25)?;
+        let mut accepted = Vec::new();
+        for hit in relation_hits {
+            let admitted = match &allowed {
+                None => true,
+                Some(a) => store
+                    .node_rowid(&hit.entity_id)
+                    .map(|rowid| a.admits(rowid * 2, &hit.entity_id))
+                    .unwrap_or(false),
+            };
+            if admitted {
+                accepted.push(hit);
+            }
+        }
+        accepted.truncate(o.limit.min(25));
+        if !accepted.is_empty() {
+            let mut seeds = Vec::new();
+            let mut matched = HashMap::new();
+            let mut via = HashMap::new();
+            let mut relation_edges = HashMap::new();
+            for hit in accepted {
+                if let Some(facts) = allowed
+                    .as_ref()
+                    .and_then(|a| a.facts.as_ref())
+                    .and_then(|facts| facts.get(&hit.entity_id))
+                {
+                    matched.insert(hit.entity_id.clone(), facts.clone());
+                }
+                via.insert(hit.entity_id.clone(), vec!["relation"]);
+                relation_edges
+                    .entry(hit.entity_id.clone())
+                    .or_insert(hit.edge_id);
+                seeds.push((hit.entity_id, hit.score as f64));
+            }
+            return Ok(Hits {
+                seeds,
+                matched,
+                notes,
+                suggestions,
+                only_matched_facts: o.filter.has_fact_filter(),
+                via,
+                fact_via: HashMap::new(),
+                fact_scores: HashMap::new(),
+                relation_edges,
+            });
+        }
+    }
 
     // Filtered searches fetch more candidates so selective filters don't starve, but only
     // when candidates can be checked for free; broad filters admit most hits anyway.
@@ -819,6 +880,7 @@ pub fn search(store: &Store, query: &str, o: &SearchOpts) -> Result<Hits> {
         node_of: HashMap::new(),
         via: HashMap::new(),
         fact_via: HashMap::new(),
+        fact_score: HashMap::new(),
     };
 
     // Exact id / alias / name: a lookup, not a search.
@@ -962,6 +1024,16 @@ pub fn search(store: &Store, query: &str, o: &SearchOpts) -> Result<Hits> {
     }
     let via = f.via;
     let fact_via = f.fact_via;
+    let fact_scores = f.fact_score;
+    for ids in matched.values_mut() {
+        ids.sort_by(|a, b| {
+            fact_scores
+                .get(b)
+                .unwrap_or(&0.0)
+                .total_cmp(fact_scores.get(a).unwrap_or(&0.0))
+                .then_with(|| b.cmp(a))
+        });
+    }
     Ok(Hits {
         seeds,
         matched,
@@ -970,6 +1042,8 @@ pub fn search(store: &Store, query: &str, o: &SearchOpts) -> Result<Hits> {
         only_matched_facts: o.filter.has_fact_filter(),
         via,
         fact_via,
+        fact_scores,
+        relation_edges: HashMap::new(),
     })
 }
 

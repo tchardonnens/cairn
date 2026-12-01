@@ -118,6 +118,7 @@ CREATE TABLE IF NOT EXISTS edges (
 CREATE UNIQUE INDEX IF NOT EXISTS edges_live ON edges(src, rel, dst) WHERE valid_to IS NULL;
 CREATE INDEX IF NOT EXISTS edges_src  ON edges(src) WHERE valid_to IS NULL;
 CREATE INDEX IF NOT EXISTS edges_dst  ON edges(dst) WHERE valid_to IS NULL;
+CREATE INDEX IF NOT EXISTS edges_rel  ON edges(rel) WHERE valid_to IS NULL;
 CREATE INDEX IF NOT EXISTS edges_path ON edges(source_path) WHERE valid_to IS NULL AND source_path IS NOT NULL;
 
 -- FTS rowid for an observation is id*2+1.

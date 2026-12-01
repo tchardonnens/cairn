@@ -87,6 +87,7 @@ dependencies = [
  "tempfile",
  "tokenizers",
  "ureq",
+ "url",
 ]
 
 [[package]]

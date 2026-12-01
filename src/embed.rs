@@ -17,6 +17,7 @@
 
 use crate::bert::Bert;
 use crate::db::{Result, meta_get, meta_set};
+use crate::util::retrieval_source;
 use crate::vector::quantize;
 use rusqlite::{Connection, params};
 use std::collections::VecDeque;
@@ -380,24 +381,45 @@ impl EmbedHandle {
 
 // ---------------------------------------------------------------- the embedding queue
 
-/// If the configured model differs from the one that produced stored vectors,
+/// Version of the text representation stored in vectors. Bump it when [`embed_text`] changes.
+pub(crate) const EMBED_TEXT_VERSION: &str = "4";
+
+struct ObservationContext {
+    id: String,
+    name: String,
+    kind: String,
+    summary: Option<String>,
+    text: String,
+    source: Option<String>,
+    source_path: Option<String>,
+}
+
+fn embedding_format_matches(conn: &Connection, e: &dyn Embedder) -> bool {
+    meta_get(conn, "embed_model").as_deref() == Some(e.id())
+        && meta_get(conn, "embed_text_version").as_deref() == Some(EMBED_TEXT_VERSION)
+}
+
+/// If the configured model or semantic text format differs from the stored vectors,
 /// drop them and queue every row again.
 pub fn ensure_model(conn: &Connection, e: &dyn Embedder) -> Result<()> {
-    if meta_get(conn, "embed_model").as_deref() != Some(e.id()) {
+    if !embedding_format_matches(conn, e) {
         let tx = crate::db::write_tx(conn)?;
-        conn.execute("DELETE FROM vecs", [])?;
-        conn.execute(
-            "INSERT OR IGNORE INTO pending(rowid) SELECT rowid FROM fts",
-            [],
-        )?;
-        meta_set(conn, "embed_model", e.id())?;
+        if !embedding_format_matches(conn, e) {
+            conn.execute("DELETE FROM vecs", [])?;
+            conn.execute(
+                "INSERT OR IGNORE INTO pending(rowid) SELECT rowid FROM fts",
+                [],
+            )?;
+            meta_set(conn, "embed_model", e.id())?;
+            meta_set(conn, "embed_text_version", EMBED_TEXT_VERSION)?;
+        }
         tx.commit()?;
     }
     Ok(())
 }
 
-/// Text that represents a row semantically. Facts are prefixed with their entity's
-/// name so "rotates on every use" is embedded as being about the auth service.
+/// Text that represents a row semantically. Observation vectors include their entity's
+/// identity, description, and source; rendered fact text remains stored separately.
 pub fn embed_text(conn: &Connection, rowid: i64) -> Result<Option<String>> {
     use rusqlite::OptionalExtension;
     if rowid % 2 == 0 {
@@ -406,13 +428,34 @@ pub fn embed_text(conn: &Connection, rowid: i64) -> Result<Option<String>> {
             .query_row([rowid], |r| r.get(0))
             .optional()?)
     } else {
-        Ok(conn
+        let row: Option<ObservationContext> = conn
             .prepare_cached(
-                "SELECT n.name || ': ' || o.text FROM observations o JOIN nodes n ON n.id = o.node_id
+                "SELECT n.id, n.name, n.type, n.summary, o.text, o.source, o.source_path
+                 FROM observations o JOIN nodes n ON n.id = o.node_id
                  WHERE o.id = ?1 AND o.valid_to IS NULL",
             )?
-            .query_row([(rowid - 1) / 2], |r| r.get(0))
-            .optional()?)
+            .query_row([(rowid - 1) / 2], |r| {
+                Ok(ObservationContext {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    kind: r.get(2)?,
+                    summary: r.get(3)?,
+                    text: r.get(4)?,
+                    source: r.get(5)?,
+                    source_path: r.get(6)?,
+                })
+            })
+            .optional()?;
+        Ok(row.map(|row| {
+            let summary = row.summary.map(|s| format!(" — {s}")).unwrap_or_default();
+            let source = retrieval_source(row.source.as_deref(), row.source_path.as_deref())
+                .map(|s| format!("\nSource: {s}"))
+                .unwrap_or_default();
+            format!(
+                "Entity: {} ({}, {}){summary}\nFact: {}{source}",
+                row.name, row.id, row.kind, row.text
+            )
+        }))
     }
 }
 
@@ -446,6 +489,11 @@ pub fn drain_pending(conn: &Connection, e: &dyn Embedder) -> Result<usize> {
         // even with several writers (server worker, CLI reindex).
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let res = (|| -> Result<()> {
+            if !embedding_format_matches(conn, e) {
+                return Err(
+                    "embedding model or text format changed while a batch was running".into(),
+                );
+            }
             let seq: i64 =
                 conn.query_row("SELECT coalesce(max(seq), 0) + 1 FROM vecs", [], |r| {
                     r.get(0)
@@ -454,16 +502,34 @@ pub fn drain_pending(conn: &Connection, e: &dyn Embedder) -> Result<usize> {
                 "INSERT OR REPLACE INTO vecs(rowid, seq, data, scale) VALUES (?1, ?2, ?3, ?4)",
             )?;
             let mut del = conn.prepare_cached("DELETE FROM pending WHERE rowid = ?1")?;
-            for ((id, _), v) in rows.iter().zip(vecs.iter()) {
-                // Only store rows still queued: text may have changed while we embedded.
-                if del.execute([id])? == 1 && !v.is_empty() {
-                    let (q, scale) = quantize(v);
-                    let bytes: Vec<u8> = q.iter().map(|x| *x as u8).collect();
-                    ins.execute(params![id, seq, bytes, scale])?;
+            let mut del_vec = conn.prepare_cached("DELETE FROM vecs WHERE rowid = ?1")?;
+            for ((id, text), v) in rows.iter().zip(vecs.iter()) {
+                // A write can re-queue the same row while the model runs. Only consume the
+                // queue entry when the text we embedded is still current.
+                match embed_text(conn, *id)? {
+                    Some(current) if current == *text => {
+                        if del.execute([id])? == 1 && !v.is_empty() {
+                            let (q, scale) = quantize(v);
+                            let bytes: Vec<u8> = q.iter().map(|x| *x as u8).collect();
+                            ins.execute(params![id, seq, bytes, scale])?;
+                        }
+                    }
+                    // Another worker may already have stored the fresh vector and consumed
+                    // `pending`; a stale worker must leave both untouched.
+                    Some(_) => {}
+                    None => {
+                        del.execute([id])?;
+                        del_vec.execute([id])?;
+                    }
                 }
             }
             for id in &gone {
-                del.execute([id])?;
+                // The INTEGER PRIMARY KEY may have been reused while other rows embedded.
+                // Only clean up a row that is still gone under the write lock.
+                if embed_text(conn, *id)?.is_none() {
+                    del.execute([id])?;
+                    del_vec.execute([id])?;
+                }
             }
             Ok(())
         })();

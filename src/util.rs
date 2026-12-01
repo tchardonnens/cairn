@@ -88,6 +88,54 @@ pub fn source_path(source: &str, root: &Path) -> Option<String> {
     Some(rel)
 }
 
+/// Source text safe to put in local search indexes and send to an embedding provider.
+/// File citations stay repo-relative; URLs omit credentials, query strings and fragments.
+pub fn retrieval_source(source: Option<&str>, source_path: Option<&str>) -> Option<String> {
+    if let Some(path) = source_path {
+        let suffix = source
+            .and_then(|source| citation_suffix(source, path))
+            .unwrap_or("");
+        return Some(format!("{path}{suffix}"));
+    }
+    let source = source?.trim();
+    if source.is_empty() {
+        return None;
+    }
+    match url::Url::parse(source) {
+        Ok(mut url) => {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_query(None);
+            url.set_fragment(None);
+            Some(url.to_string())
+        }
+        // A malformed URL may still contain credentials. Keep it out rather than
+        // guessing which part is safe to send to a remote embedder.
+        Err(_) if source.contains("://") => None,
+        Err(_) => Some(source.to_string()),
+    }
+}
+
+fn citation_suffix<'a>(source: &'a str, path: &str) -> Option<&'a str> {
+    let source = source.trim().trim_start_matches("./");
+    let start = source.rfind(path)? + path.len();
+    let suffix = &source[start..];
+    if suffix.is_empty()
+        || suffix.strip_prefix(':').is_some_and(|s| {
+            !s.is_empty() && s.split(':').all(|n| n.chars().all(|c| c.is_ascii_digit()))
+        })
+        || suffix.strip_prefix('#').is_some_and(|s| {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | ':'))
+        })
+    {
+        Some(suffix)
+    } else {
+        None
+    }
+}
+
 /// FTS5 queries for free text: `(all, any)`. `all` ANDs the terms (precise and cheap
 /// to rank), `any` ORs them (the fallback when too few entries contain every term).
 pub fn fts_queries(q: &str) -> Option<(String, String)> {
@@ -291,6 +339,34 @@ mod tests {
         assert_eq!(
             source_path("Cargo.toml", &root).as_deref(),
             Some("Cargo.toml")
+        );
+    }
+
+    #[test]
+    fn retrieval_sources_drop_secrets_and_keep_safe_citations() {
+        assert_eq!(
+            retrieval_source(Some("/repo/src/a.rs:3:4"), Some("src/a.rs")).as_deref(),
+            Some("src/a.rs:3:4")
+        );
+        assert_eq!(
+            retrieval_source(Some("./src/a.rs#L1-L9"), Some("src/a.rs")).as_deref(),
+            Some("src/a.rs#L1-L9")
+        );
+        assert_eq!(
+            retrieval_source(
+                Some("https://user:pass@example.com/a?token=secret#private"),
+                None
+            )
+            .as_deref(),
+            Some("https://example.com/a")
+        );
+        assert_eq!(
+            retrieval_source(Some("https://[bad]?token=secret"), None),
+            None
+        );
+        assert_eq!(
+            retrieval_source(Some("user said so"), None).as_deref(),
+            Some("user said so")
         );
     }
 

@@ -1,10 +1,10 @@
 //! Graph operations: write (remember / supersede / forget) and read (recall).
 
-use crate::db::Result;
+use crate::db::{Result, meta_get, meta_set, write_tx};
 use crate::embed::{EmbedHandle, EmbedState, Embedder};
 use crate::index::index_row;
 use crate::search::{self, Allowed, Filter, Mode, SearchOpts};
-use crate::util::{est_tokens, norm_text, now, slug_id, slug_rel, source_path};
+use crate::util::{est_tokens, norm_text, now, retrieval_source, slug_id, slug_rel, source_path};
 use crate::vector::VecIndex;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
@@ -12,6 +12,15 @@ use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
+
+const SEARCH_TEXT_VERSION: &str = "3";
+
+fn observation_search_text(text: &str, source: Option<&str>, source_path: Option<&str>) -> String {
+    match retrieval_source(source, source_path) {
+        Some(source) => format!("{text}\n{source}"),
+        None => text.to_string(),
+    }
+}
 
 pub struct Store {
     pub conn: Connection,
@@ -197,15 +206,16 @@ impl Store {
             .query_map([], |r| r.get(0))?
             .collect::<std::result::Result<_, _>>()?;
         for id in ids {
-            store.reindex_node(&id)?;
+            store.reindex_node(&id, false)?;
         }
-        let facts: Vec<(i64, String)> = store
+        let facts: Vec<(i64, String, Option<String>, Option<String>)> = store
             .conn
-            .prepare("SELECT id, text FROM observations")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .prepare("SELECT id, text, source, source_path FROM observations")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<std::result::Result<_, _>>()?;
-        for (id, text) in facts {
-            store.set_text(id * 2 + 1, Some(&text))?;
+        for (id, text, source, source_path) in facts {
+            let body = observation_search_text(&text, source.as_deref(), source_path.as_deref());
+            store.set_text(id * 2 + 1, Some(&body))?;
         }
         tx.commit()?;
         Ok(store)
@@ -228,6 +238,32 @@ impl Store {
         {
             v.remove(rowid);
         }
+        Ok(())
+    }
+
+    /// Rebuild source-aware fact search text once for databases created by older versions.
+    fn ensure_search_text(&self) -> Result<()> {
+        if meta_get(&self.conn, "search_text_version").as_deref() == Some(SEARCH_TEXT_VERSION) {
+            return Ok(());
+        }
+        let tx = write_tx(&self.conn)?;
+        if meta_get(&self.conn, "search_text_version").as_deref() != Some(SEARCH_TEXT_VERSION) {
+            let rows: Vec<(i64, String, Option<String>, Option<String>)> = self
+                .conn
+                .prepare(
+                    "SELECT id, text, source, source_path FROM observations
+                     WHERE valid_to IS NULL AND (source IS NOT NULL OR source_path IS NOT NULL)",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<std::result::Result<_, _>>()?;
+            for (id, text, source, source_path) in rows {
+                let body =
+                    observation_search_text(&text, source.as_deref(), source_path.as_deref());
+                self.set_text(id * 2 + 1, Some(&body))?;
+            }
+            meta_set(&self.conn, "search_text_version", SEARCH_TEXT_VERSION)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -342,7 +378,7 @@ impl Store {
     }
 
     /// Rebuild the FTS row describing a node (id, name, type, summary, aliases).
-    pub(crate) fn reindex_node(&self, id: &str) -> Result<()> {
+    pub(crate) fn reindex_node(&self, id: &str, reembed_observations: bool) -> Result<()> {
         let (rowid, name, kind, summary): (i64, String, String, Option<String>) = self
             .conn
             .prepare_cached("SELECT rowid, name, type, summary FROM nodes WHERE id = ?1")?
@@ -359,7 +395,36 @@ impl Store {
             summary.unwrap_or_default(),
             aliases.join(" ")
         );
-        self.set_text(rowid * 2, Some(&body))
+        self.set_text(rowid * 2, Some(&body))?;
+        if reembed_observations {
+            self.reembed_observations(id)?;
+        }
+        Ok(())
+    }
+
+    /// Entity metadata is part of every observation vector, but not its FTS text.
+    fn reembed_observations(&self, id: &str) -> Result<()> {
+        let rowids: Vec<i64> = self
+            .conn
+            .prepare_cached(
+                "SELECT id * 2 + 1 FROM observations WHERE node_id = ?1 AND valid_to IS NULL",
+            )?
+            .query_map([id], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        let mut delete = self
+            .conn
+            .prepare_cached("DELETE FROM vecs WHERE rowid = ?1")?;
+        let mut queue = self
+            .conn
+            .prepare_cached("INSERT OR IGNORE INTO pending(rowid) VALUES (?1)")?;
+        for rowid in rowids {
+            delete.execute([rowid])?;
+            queue.execute([rowid])?;
+            if let Some(index) = self.vindex.borrow_mut().as_mut() {
+                index.remove(rowid);
+            }
+        }
+        Ok(())
     }
 
     fn add_alias(&self, alias: &str, node_id: &str) -> Result<()> {
@@ -395,12 +460,12 @@ impl Store {
             Some(existing) => existing,
             None => pr_id.clone().unwrap_or(id),
         };
-        let exists: bool = self
+        let old_context: Option<(String, String, String, Option<String>)> = self
             .conn
-            .prepare_cached("SELECT 1 FROM nodes WHERE id = ?1")?
-            .query_row([&id], |_| Ok(()))
-            .optional()?
-            .is_some();
+            .prepare_cached("SELECT id, name, type, summary FROM nodes WHERE id = ?1")?
+            .query_row([&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .optional()?;
+        let exists = old_context.is_some();
         if exists {
             self.conn
                 .prepare_cached(
@@ -446,7 +511,11 @@ impl Store {
         for a in &e.aliases {
             self.add_alias(a, &id)?;
         }
-        self.reindex_node(&id)?;
+        let new_context: (String, String, String, Option<String>) = self
+            .conn
+            .prepare_cached("SELECT id, name, type, summary FROM nodes WHERE id = ?1")?
+            .query_row([&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        self.reindex_node(&id, old_context.as_ref() != Some(&new_context))?;
         Ok((id, !exists))
     }
 
@@ -537,7 +606,8 @@ impl Store {
             return Ok(None);
         }
         let id = self.conn.last_insert_rowid();
-        self.set_text(id * 2 + 1, Some(text))?;
+        let body = observation_search_text(text, source, spath.as_deref());
+        self.set_text(id * 2 + 1, Some(&body))?;
         self.touch(node_id, t)?;
         Ok(Some(id))
     }
@@ -788,7 +858,7 @@ impl Store {
         if name != from {
             self.add_alias(&name, into)?;
         }
-        self.reindex_node(into)
+        self.reindex_node(into, true)
     }
 
     /// Repair what older versions let in: PR entities under non-canonical ids or types,
@@ -832,7 +902,7 @@ impl Store {
                             params![id, canon],
                         )?;
                         self.add_alias(id, &canon)?;
-                        self.reindex_node(&canon)?;
+                        self.reindex_node(&canon, true)?;
                     }
                 }
             }
@@ -843,7 +913,7 @@ impl Store {
                         "UPDATE nodes SET type = ?2 WHERE id = ?1",
                         params![canon, crate::pr::PR_TYPE],
                     )?;
-                    self.reindex_node(&canon)?;
+                    self.reindex_node(&canon, true)?;
                 }
             }
         }
@@ -859,7 +929,7 @@ impl Store {
                 if apply {
                     self.conn
                         .execute("UPDATE nodes SET type = ?2 WHERE id = ?1", params![id, t])?;
-                    self.reindex_node(&id)?;
+                    self.reindex_node(&id, true)?;
                 }
             }
         }
@@ -937,6 +1007,7 @@ impl Store {
     /// Search the graph and return one compact, ranked block: matching entities with
     /// their facts and relations, plus their neighborhood up to `depth` hops.
     pub fn recall(&self, query: &str, opts: RecallOpts) -> Result<String> {
+        self.ensure_search_text()?;
         let depth = opts.depth.min(2);
         let limit = opts.limit.clamp(1, 25);
         let budget_chars = opts.budget_tokens.clamp(200, 20_000) * 4;
@@ -957,6 +1028,7 @@ impl Store {
         }
         let seeds = hits.seeds.clone();
         let matched_obs = &hits.matched;
+        let relation_edges = &hits.relation_edges;
         // Filtered listings stay focused: no neighborhood expansion.
         let depth = if query.trim().is_empty() { 0 } else { depth };
 
@@ -1021,6 +1093,7 @@ impl Store {
                 *is_seed,
                 matched_obs.get(id).map(Vec::as_slice).unwrap_or(&[]),
                 *is_seed && hits.only_matched_facts,
+                is_seed.then(|| relation_edges.get(id).copied()).flatten(),
                 // The best match gets room for detail; the rest stay short so more entities fit.
                 if listing || !rendered_seeds.is_empty() {
                     4
@@ -1109,6 +1182,7 @@ impl Store {
         is_seed: bool,
         matched: &[i64],
         only_matched: bool,
+        relation_edge: Option<i64>,
         seed_cap: usize,
     ) -> Result<String> {
         let (name, kind, summary, pinned): (String, String, Option<String>, bool) = self
@@ -1133,28 +1207,71 @@ impl Store {
             let _ = writeln!(s, "{sum}");
         }
 
-        // Facts: text matches first, then newest.
+        // Facts: fetch ranked matches directly, even when they are older than the
+        // newest-facts window, then fill the remaining slots with recent context.
         let cap = if is_seed { seed_cap } else { 3 };
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT id, text, source, stale, created_at FROM observations
-             WHERE node_id = ?1 AND valid_to IS NULL ORDER BY created_at DESC, id DESC LIMIT 200",
-        )?;
-        let mut facts: Vec<(i64, String, Option<String>, bool, i64)> = stmt
-            .query_map([id], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get::<_, i64>(3)? != 0,
-                    r.get(4)?,
-                ))
-            })?
-            .collect::<std::result::Result<_, _>>()?;
-        if only_matched {
-            facts.retain(|f| matched.contains(&f.0));
+        let mut facts: Vec<(i64, String, Option<String>, bool, i64)> = Vec::with_capacity(cap);
+        let matched_ids: std::collections::HashSet<i64> = matched.iter().copied().collect();
+        if !matched.is_empty() {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id, text, source, stale, created_at FROM observations
+                 WHERE id = ?1 AND node_id = ?2 AND valid_to IS NULL",
+            )?;
+            for oid in matched {
+                if facts.len() == cap {
+                    break;
+                }
+                if let Some(fact) = stmt
+                    .query_row(params![oid, id], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get::<_, i64>(3)? != 0,
+                            r.get(4)?,
+                        ))
+                    })
+                    .optional()?
+                {
+                    facts.push(fact);
+                }
+            }
         }
-        let total = facts.len();
-        facts.sort_by_key(|f| !matched.contains(&f.0));
+        if !only_matched && facts.len() < cap {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id, text, source, stale, created_at FROM observations
+                 WHERE node_id = ?1 AND valid_to IS NULL
+                 ORDER BY created_at DESC, id DESC LIMIT ?2",
+            )?;
+            let recent = stmt
+                .query_map(params![id, (cap + matched_ids.len()) as i64], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get::<_, i64>(3)? != 0,
+                        r.get(4)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            for fact in recent {
+                if !matched_ids.contains(&fact.0) {
+                    facts.push(fact);
+                    if facts.len() == cap {
+                        break;
+                    }
+                }
+            }
+        }
+        let total = if only_matched {
+            matched.len()
+        } else {
+            self.conn.query_row(
+                "SELECT count(*) FROM observations WHERE node_id = ?1 AND valid_to IS NULL",
+                [id],
+                |r| r.get::<_, i64>(0).map(|n| n as usize),
+            )?
+        };
         for (oid, text, source, stale, at) in facts.iter().take(cap) {
             // The stored date, so facts don't need a hand-typed one.
             let _ = write!(s, "- {text} (#{oid}, {}", crate::backup::day_string(*at));
@@ -1181,15 +1298,20 @@ impl Store {
 
         if is_seed {
             let mut rels = self.conn.prepare_cached(
-                "SELECT e.rel, e.dst, n.name, 1, e.stale FROM edges e JOIN nodes n ON n.id = e.dst
-                   WHERE e.src = ?1 AND e.valid_to IS NULL
-                 UNION ALL
-                 SELECT e.rel, e.src, n.name, 0, e.stale FROM edges e JOIN nodes n ON n.id = e.src
-                   WHERE e.dst = ?1 AND e.valid_to IS NULL
-                 LIMIT 16",
+                "SELECT rel, other, other_name, out_dir, stale FROM (
+                   SELECT e.id edge_id, e.rel rel, e.dst other, n.name other_name,
+                          1 out_dir, e.stale stale
+                     FROM edges e JOIN nodes n ON n.id = e.dst
+                    WHERE e.src = ?1 AND e.valid_to IS NULL
+                   UNION ALL
+                   SELECT e.id edge_id, e.rel rel, e.src other, n.name other_name,
+                          0 out_dir, e.stale stale
+                     FROM edges e JOIN nodes n ON n.id = e.src
+                    WHERE e.dst = ?1 AND e.valid_to IS NULL
+                 ) ORDER BY CASE WHEN edge_id = ?2 THEN 0 ELSE 1 END, edge_id LIMIT 16",
             )?;
             let rows: Vec<(String, String, String, bool, bool)> = rels
-                .query_map([id], |r| {
+                .query_map(rusqlite::params![id, relation_edge], |r| {
                     Ok((
                         r.get(0)?,
                         r.get(1)?,

@@ -15,6 +15,7 @@ impl Client {
     fn start(db: &std::path::Path) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_cairn"));
         cmd.env("XDG_CONFIG_HOME", "/nonexistent-cairn-test-config")
+            .env("XDG_DATA_HOME", db.parent().unwrap())
             .env("CAIRN_DAEMON", "0");
         cmd.env("CAIRN_DB", db);
         Self::spawn(cmd)
@@ -192,6 +193,7 @@ fn full_protocol_roundtrip() {
 fn run_hook(db: &std::path::Path, dir: &std::path::Path, brief: Option<&str>) -> String {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cairn"));
     cmd.env("XDG_CONFIG_HOME", "/nonexistent-cairn-test-config")
+        .env("XDG_DATA_HOME", db.parent().unwrap())
         .env("CAIRN_DAEMON", "0");
     cmd.args(["hook", "session-start"])
         .env("CAIRN_DB", db)
@@ -284,7 +286,7 @@ fn bare_command(cwd: &std::path::Path) -> Command {
         .env_remove("CAIRN_PROJECT_DIR")
         .env_remove("CLAUDE_PROJECT_DIR")
         .env_remove("CAIRN_HOST")
-        .env_remove("XDG_DATA_HOME");
+        .env("XDG_DATA_HOME", cwd.parent().unwrap_or(cwd));
     cmd
 }
 
@@ -360,7 +362,8 @@ fn hosted_command(host_cwd: &std::path::Path, plugin: &std::path::Path) -> Comma
         .env_remove("XDG_DATA_HOME")
         .env("CAIRN_PLUGIN_DIR", plugin)
         .env("CAIRN_EXE", env!("CARGO_BIN_EXE_cairn"))
-        .env("CAIRN_HOST", "codex");
+        .env("CAIRN_HOST", "codex")
+        .env("XDG_DATA_HOME", host_cwd.parent().unwrap_or(host_cwd));
     sh
 }
 
@@ -396,7 +399,7 @@ fn never_stores_memory_inside_a_plugin_install() {
     let plugin = fake_plugin_dir(tmp.path());
     // Host and server both inside the plugin: no signal anywhere.
     let mut cmd = hosted_command(&plugin, &plugin);
-    cmd.env("HOME", &home);
+    cmd.env("HOME", &home).env_remove("XDG_DATA_HOME");
     let mut c = Client::spawn_raw(cmd);
     c.request("initialize", json!({"protocolVersion": "2025-06-18"}));
     let (out, err) = c.call(
@@ -418,6 +421,7 @@ fn survives_a_closed_stderr() {
     let tmp = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_cairn"))
         .env("XDG_CONFIG_HOME", "/nonexistent-cairn-test-config")
+        .env("XDG_DATA_HOME", tmp.path())
         .env("CAIRN_DAEMON", "0")
         .arg("serve")
         .env("CAIRN_DB", tmp.path().join("g.db"))
@@ -559,4 +563,29 @@ fn session_survives_daemon_restart() {
     std::thread::sleep(std::time::Duration::from_millis(300));
     let (out, err) = c.call("recall", json!({"query": "jwt"}));
     assert!(!err && out.contains("Tokens are JWTs"), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_in_process_fallback_while_an_older_daemon_is_active() {
+    use std::os::unix::net::UnixListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("cairn");
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = dir.join("daemon-old.sock");
+    let _listener = UnixListener::bind(&old).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_cairn"))
+        .arg("serve")
+        .env("XDG_CONFIG_HOME", "/nonexistent-cairn-test-config")
+        .env("XDG_DATA_HOME", tmp.path())
+        .env("CAIRN_MENUBAR", "0")
+        .env("CAIRN_EMBED", "hash")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("older cairn daemon"), "{stderr}");
+    assert!(stderr.contains("close sessions"), "{stderr}");
 }

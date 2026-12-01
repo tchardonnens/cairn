@@ -8,7 +8,7 @@
 //! new model) embeds them as usual.
 
 use crate::db::{Result, meta_set, write_tx};
-use crate::embed::{Embedder, embed_text};
+use crate::embed::{EMBED_TEXT_VERSION, Embedder, embed_text};
 use crate::vector::quantize;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -232,6 +232,7 @@ pub fn cutover(conn: &Connection, name: &str) -> Result<usize> {
         }
     }
     meta_set(&tx, "embed_model", &model)?;
+    meta_set(&tx, "embed_text_version", EMBED_TEXT_VERSION)?;
     tx.execute("DELETE FROM vecs_next", [])?;
     tx.execute(
         "UPDATE backfill_status SET status = ?2, updated_at = ?3 WHERE name = ?1",
@@ -298,9 +299,9 @@ mod tests {
                 [],
             )
             .unwrap();
-        s.reindex_node("svc:a").unwrap();
+        s.reindex_node("svc:a", true).unwrap();
         let requeued = cutover(&s.conn, "m").unwrap();
-        assert_eq!(requeued, 1);
+        assert_eq!(requeued, 2, "entity and contextual observation changed");
         let (n, width) = live(&s.conn);
         assert_eq!(width, 16);
         assert_eq!(
@@ -312,6 +313,27 @@ mod tests {
         assert_eq!(
             crate::db::meta_get(&s.conn, "embed_model").as_deref(),
             Some(next.id())
+        );
+        assert_eq!(
+            crate::db::meta_get(&s.conn, "embed_text_version").as_deref(),
+            Some(EMBED_TEXT_VERSION)
+        );
+        let before_ensure = (
+            live(&s.conn),
+            s.conn
+                .query_row("SELECT count(*) FROM pending", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+        );
+        crate::embed::ensure_model(&s.conn, &next).unwrap();
+        assert_eq!(
+            (
+                live(&s.conn),
+                s.conn
+                    .query_row("SELECT count(*) FROM pending", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+            ),
+            before_ensure,
+            "ensure_model keeps cutover vectors"
         );
         assert_eq!(cutover(&s.conn, "m").unwrap(), 0, "idempotent");
     }
