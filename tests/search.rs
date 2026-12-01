@@ -277,6 +277,13 @@ fn correct_words_and_partial_last_words_are_left_alone() {
 // ---------------------------------------------------------------- metadata
 
 #[test]
+fn empty_graph_hybrid_search_returns_no_match() {
+    let s = store();
+    let out = s.recall("nothing here", opts(Mode::Hybrid)).unwrap();
+    assert!(out.starts_with("No match"), "{out}");
+}
+
+#[test]
 fn filters_without_a_query_list_matching_entities() {
     let mut s = store();
     seed(&mut s);

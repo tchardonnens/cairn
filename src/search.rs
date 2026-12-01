@@ -1110,11 +1110,14 @@ fn rank_channels(
         .flat_map(HashMap::keys)
         .map(String::as_str)
         .collect();
+    if ids.is_empty() {
+        return Ok((HashMap::new(), HashMap::new()));
+    }
     let newest: i64 = store
         .conn
         .query_row("SELECT max(updated_at) FROM nodes", [], |row| row.get(0))?;
     let mut factors = HashMap::new();
-    if !ids.is_empty() {
+    {
         let placeholders = (0..ids.len()).map(|_| "?").collect::<Vec<_>>().join(",");
         let sql = format!("SELECT id, updated_at FROM nodes WHERE id IN ({placeholders})");
         let mut stmt = store.conn.prepare(&sql)?;
