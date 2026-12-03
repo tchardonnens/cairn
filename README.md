@@ -46,6 +46,7 @@ To prebuild it, or for any other MCP client, run `cargo install --path .` and re
 | `remember(entities[], observations[], relations[])` | Batched, idempotent save. Facts can cite a file or URL. |
 | `supersede(fact_id, new_text?)` | Retire a fact that changed, with its replacement; without `new_text` when it simply stopped being true. `items: [...]` changes several in one call. |
 | `forget(entity \| fact_id)` | Delete something that was wrong. |
+| `history(query?, around?, since?, all_projects?)` | Keyword search over raw past Codex and Claude Code transcripts, for detail no fact kept. `around: <#id>` reads the events around a hit. |
 
 Two skills tell agents when to use these: `project-memory`, and `pr-tracking`, which records the pull requests they open or review. A hook also tracks PRs automatically from `gh pr …` commands and GitHub tools.
 
@@ -54,6 +55,8 @@ Two skills tell agents when to use these: `project-memory`, and `pr-tracking`, w
 Each project has its own graph in `<git root>/.cairn/graph.db`. It's gitignored; delete `.cairn/.gitignore` to share it through git. When cairn can't tell which project it's in, it uses `~/.local/share/cairn/global.db`. Set `CAIRN_DB` to choose the file yourself.
 
 cairn takes hourly snapshots when memory changed, in `~/.local/share/cairn/backups/`. To restore one, run `cairn backup restore latest`.
+
+`history` indexes `~/.codex/sessions` and `~/.claude/projects` into one machine-wide `~/.local/share/cairn/history.db` (`CAIRN_HISTORY_DB` to move it). Each call reads only what was appended since the last one; the first call indexes everything (about 20 s and 300 MB for 2.6 GB of logs). Tool outputs are cut to 4,000 characters per event.
 
 ## Settings
 
@@ -90,11 +93,13 @@ Some settings send memory off your machine, by design:
 - **`CAIRN_BACKUP_GIT` pushes.** Each backup commits the whole graph as JSONL and runs `git push` if the repository has a remote. Use a private remote, or none.
 - **`CAIRN_EMBED=http` sends your text.** Every entity and fact goes to `CAIRN_EMBED_URL`, with `CAIRN_EMBED_API_KEY` as a bearer token. The default, `local`, sends nothing.
 - **`CAIRN_DECISION_URL` sends each free-text query and the top three candidates.** Candidate context includes names, summaries and up to four facts, but not source URLs. Leave it unset for fully local recall.
+- **`history.db` holds copies of your transcripts,** including tool outputs that may contain secrets. It stays local and is not backed up or exported.
 
 ## CLI
 
 ```
 cairn recall [query] [--type T] [--related-to ID] [--since 7d] …
+cairn history [query] [--around ID] [--since 7d] [--limit N]
 cairn pr list [--all] | pr record <url>
 cairn backup [list | restore latest] | export [--out FILE]
 cairn reindex | stats | path | version

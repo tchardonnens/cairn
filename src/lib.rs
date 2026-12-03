@@ -10,6 +10,7 @@
 //! - [`mcp`]: synchronous stdio MCP server
 //! - [`hooks`]: Claude Code hook entry points
 //! - [`pr`]: pull request tracking (state, project, touched entities)
+//! - [`history`]: keyword search over raw agent session transcripts
 
 pub mod backup;
 pub mod bert;
@@ -21,6 +22,7 @@ pub mod db;
 pub mod decision;
 pub mod embed;
 pub mod git;
+pub mod history;
 pub mod hooks;
 pub mod hub;
 pub mod index;

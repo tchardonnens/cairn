@@ -102,6 +102,22 @@ pub fn tools() -> Value {
         },
         "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false}
       }
+      ,{
+        "name": "history",
+        "title": "Search past agent sessions",
+        "description": "Keyword search over the raw transcripts of past Codex and Claude Code sessions (user messages, answers, tool calls and outputs), for detail no saved fact kept: an exact command, error, decision or why. Hits show #id, date, agent, session and a snippet; pass around: <#id> to read the surrounding events. Scoped to this project unless all_projects is true. Use after recall comes up short.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "query": {"type": "string", "description": "Keywords; all must match, falling back to any"},
+            "around": {"type": "integer", "description": "Event #id from a previous hit: show its neighbors in the same session"},
+            "since": {"type": "string", "description": "Only events since: '12h', '7d', '2026-10-01'"},
+            "all_projects": {"type": "boolean", "default": false},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10}
+          }
+        },
+        "annotations": {"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false}
+      }
     ])
 }
 
@@ -169,6 +185,25 @@ pub fn call_tool(store: &mut Store, name: &str, args: &Value) -> Result<String, 
             (None, Some(id)) => store.forget_observation(id).map_err(e),
             _ => Err("pass `entity` or `fact_id`".into()),
         },
+        "history" => {
+            let since = match s("since") {
+                Some(v) => Some(crate::util::parse_since(v).ok_or(format!("invalid since: {v}"))?),
+                None => None,
+            };
+            let all = args.get("all_projects").and_then(Value::as_bool) == Some(true);
+            let conn = crate::history::open(&crate::history::db_path()).map_err(e)?;
+            crate::history::query(
+                &conn,
+                &crate::history::Query {
+                    text: s("query"),
+                    around: args.get("around").and_then(Value::as_i64),
+                    project: (!all).then_some(store.root.as_path()),
+                    since,
+                    limit: n("limit").map(|v| v.clamp(1, 50) as usize).unwrap_or(10),
+                },
+            )
+            .map_err(e)
+        }
         other => Err(format!("unknown tool `{other}`")),
     }
 }

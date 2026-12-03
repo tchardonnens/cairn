@@ -24,6 +24,7 @@ The default `hybrid` mode is right almost always: it fuses exact, keyword and me
 - Raise `depth` (max 2) for "how does X connect to everything", lower `budget_tokens` when you only need a pointer.
 - A `> corrected …` or `> semantic …` line at the top explains how the query was interpreted.
 - An empty result means nothing is cached yet: explore normally, then save what you found.
+- Facts are a cache over past sessions. When `recall` misses a detail (the exact command, error, or why a choice was made), search the raw transcripts with `history("keywords")`, then `history(around: <#id>)` to read the context. Save what you find with `remember`.
 
 ## Writing: batch, cite, keep it durable
 

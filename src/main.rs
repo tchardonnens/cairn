@@ -167,6 +167,19 @@ fn run() -> db::Result<ExitCode> {
             };
             println!("{}", store.recall(&q, opts)?);
         }
+        "history" => {
+            // Searches every project; the MCP tool scopes to the current one.
+            let q = positional(rest).join(" ");
+            let conn = cairn::history::open(&cairn::history::db_path())?;
+            let query = cairn::history::Query {
+                text: (!q.is_empty()).then_some(q.as_str()),
+                around: flag(rest, "--around").map(|v: usize| v as i64),
+                project: None,
+                since: sflag(rest, "--since").and_then(|s| cairn::util::parse_since(&s)),
+                limit: flag(rest, "--limit").unwrap_or(10),
+            };
+            println!("{}", cairn::history::query(&conn, &query)?);
+        }
         "reindex" => {
             let store = hooks::open_store(None)?.with_embedder(EmbedHandle::load_now());
             match store.embed.state() {

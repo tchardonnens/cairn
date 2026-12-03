@@ -116,7 +116,10 @@ fn full_protocol_roundtrip() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["recall", "remember", "supersede", "forget"]);
+    assert_eq!(
+        names,
+        ["recall", "remember", "supersede", "forget", "history"]
+    );
 
     let (msg, err) = c.call("remember", json!({
         "entities": [{"id": "svc:auth", "name": "Auth service", "type": "service", "summary": "Session tokens"}],
