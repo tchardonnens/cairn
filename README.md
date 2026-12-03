@@ -56,7 +56,7 @@ Each project has its own graph in `<git root>/.cairn/graph.db`. It's gitignored;
 
 cairn takes hourly snapshots when memory changed, in `~/.local/share/cairn/backups/`. To restore one, run `cairn backup restore latest`.
 
-`history` indexes `~/.codex/sessions` and `~/.claude/projects` into one machine-wide `~/.local/share/cairn/history.db` (`CAIRN_HISTORY_DB` to move it). Each call reads only what was appended since the last one; the first call indexes everything (about 20 s and 300 MB for 2.6 GB of logs). Tool outputs are cut to 4,000 characters per event.
+`history` indexes `~/.codex/sessions` and `~/.claude/projects` into one machine-wide `~/.local/share/cairn/history.db` (`CAIRN_HISTORY_DB` to move it). Each call reads only what was appended since the last one; the first call indexes everything (about 20 s and 300 MB for 2.6 GB of logs). Tool outputs are cut to 4,000 characters per event. Results rank user and agent messages above tool output and recent events above old ones, collapse identical texts, and, from MCP, cover the current repository including its other clones and worktrees.
 
 ## Settings
 

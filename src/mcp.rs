@@ -105,7 +105,7 @@ pub fn tools() -> Value {
       ,{
         "name": "history",
         "title": "Search past agent sessions",
-        "description": "Keyword search over the raw transcripts of past Codex and Claude Code sessions (user messages, answers, tool calls and outputs), for detail no saved fact kept: an exact command, error, decision or why. Hits show #id, date, agent, session and a snippet; pass around: <#id> to read the surrounding events. Scoped to this project unless all_projects is true. Use after recall comes up short.",
+        "description": "Keyword search over the raw transcripts of past Codex and Claude Code sessions (user messages, answers, tool calls and outputs), for detail no saved fact kept: an exact command, error, decision or why. Hits show #id, date, agent, session and a snippet; pass around: <#id> to read the surrounding events. Scoped to this repository (any clone or worktree) unless all_projects is true. Ranks what the user and agent said above tool output, and recent above old. Use after recall comes up short.",
         "inputSchema": {
           "type": "object",
           "properties": {

@@ -78,3 +78,94 @@ fn indexes_appended_codex_and_claude_events() {
     let ctx = cairn(tmp.path(), &["history", "--around", id]);
     assert!(ctx.starts_with("Session codex-1"), "{ctx}");
 }
+
+#[test]
+fn scopes_to_repo_across_worktrees_and_collapses_duplicates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = tmp.path().join("main");
+    let wt = tmp.path().join("wt");
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    };
+    std::fs::create_dir_all(&main).unwrap();
+    git(&main, &["init", "-q"]);
+    git(
+        &main,
+        &["remote", "add", "origin", "git@github.com:me/app.git"],
+    );
+    git(
+        &main,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "x",
+        ],
+    );
+    git(&main, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+    let other = tmp.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+
+    let dir = tmp.path().join("codex/sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let session = |name: &str, cwd: &std::path::Path, text: &str| {
+        let line = |ts: &str, payload: serde_json::Value| {
+            serde_json::json!({"timestamp": ts, "type": "response_item", "payload": payload})
+                .to_string()
+        };
+        let meta = serde_json::json!({"timestamp": "2026-12-01T10:00:00Z", "type": "session_meta", "payload": {"id": name, "cwd": cwd}});
+        let msg = serde_json::json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]});
+        std::fs::write(
+            dir.join(format!("{name}.jsonl")),
+            format!(
+                "{meta}
+{}
+{}
+",
+                line("2026-12-01T10:00:01Z", msg.clone()),
+                line("2026-12-01T10:00:02Z", msg)
+            ),
+        )
+        .unwrap();
+    };
+    session("in-worktree", &wt, "the walrus migration");
+    session("elsewhere", &other, "the walrus migration elsewhere");
+
+    unsafe {
+        std::env::set_var("CODEX_HOME", tmp.path().join("codex"));
+        std::env::set_var("CLAUDE_CONFIG_DIR", tmp.path().join("claude"));
+    }
+    let conn = cairn::history::open(&tmp.path().join("h.db")).unwrap();
+    let out = cairn::history::query(
+        &conn,
+        &cairn::history::Query {
+            text: Some("walrus"),
+            around: None,
+            project: Some(&main),
+            since: None,
+            limit: 10,
+        },
+    )
+    .unwrap();
+    let hits: Vec<_> = out.lines().filter(|l| l.starts_with('#')).collect();
+    assert_eq!(
+        hits.len(),
+        1,
+        "worktree session only, duplicate collapsed: {out}"
+    );
+    assert!(hits[0].contains("in-workt"), "{out}");
+}

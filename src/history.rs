@@ -9,6 +9,7 @@ use crate::db::{self, Result};
 use crate::util::{fts_queries, parse_since};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -17,7 +18,8 @@ CREATE TABLE IF NOT EXISTS files (
   path    TEXT PRIMARY KEY,
   offset  INTEGER NOT NULL,
   session TEXT,
-  cwd     TEXT
+  cwd     TEXT,
+  repo    TEXT
 );
 CREATE TABLE IF NOT EXISTS events (
   id      INTEGER PRIMARY KEY,
@@ -25,13 +27,18 @@ CREATE TABLE IF NOT EXISTS events (
   agent   TEXT NOT NULL,
   ts      INTEGER NOT NULL,
   cwd     TEXT,
+  repo    TEXT,
   role    TEXT NOT NULL,
   text    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS events_session ON events(session, id);
+CREATE INDEX IF NOT EXISTS events_repo ON events(repo);
 CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
   text, content = 'events', content_rowid = 'id', tokenize = 'porter unicode61'
 );";
+
+/// Per-file progress: byte offset, then the session, cwd and repo seen so far.
+type FileState = (i64, Option<String>, Option<String>, Option<String>);
 
 /// Longest text kept per event: tool outputs can be megabytes.
 const MAX_EVENT_CHARS: usize = 4000;
@@ -85,31 +92,37 @@ fn jsonl_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// Index whatever was appended to session logs since the last call. Returns events added.
 pub fn refresh(conn: &Connection) -> Result<usize> {
     let mut added = 0;
+    let mut repos = HashMap::new();
     for (agent, dir) in roots() {
         let mut files = Vec::new();
         jsonl_files(&dir, &mut files);
         for f in files {
-            added += refresh_file(conn, agent, &f)?;
+            added += refresh_file(conn, agent, &f, &mut repos)?;
         }
     }
     Ok(added)
 }
 
-fn refresh_file(conn: &Connection, agent: &str, path: &Path) -> Result<usize> {
+fn refresh_file(
+    conn: &Connection,
+    agent: &str,
+    path: &Path,
+    repos: &mut HashMap<String, Option<String>>,
+) -> Result<usize> {
     let key = path.to_string_lossy();
     let Ok(meta) = std::fs::metadata(path) else {
         return Ok(0);
     };
     // Lock before reading the offset, so concurrent refreshes can't index a line twice.
     let tx = db::write_tx(conn)?;
-    let prev: Option<(i64, Option<String>, Option<String>)> = tx
+    let prev: Option<FileState> = tx
         .query_row(
-            "SELECT offset, session, cwd FROM files WHERE path = ?1",
+            "SELECT offset, session, cwd, repo FROM files WHERE path = ?1",
             [&key],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let (mut offset, mut session, mut cwd) = prev.unwrap_or((0, None, None));
+    let (mut offset, mut session, mut cwd, mut repo) = prev.unwrap_or((0, None, None, None));
     // A shorter file was rewritten: start over (its old events stay; rare).
     if (meta.len() as i64) < offset {
         offset = 0;
@@ -136,9 +149,17 @@ fn refresh_file(conn: &Connection, agent: &str, path: &Path) -> Result<usize> {
             continue;
         };
         let parsed = match agent {
-            "codex" => codex_event(&d, &mut session, &mut cwd),
+            "codex" => codex_event(&d, &mut session, &mut cwd, &mut repo),
             _ => claude_event(&d, &mut session, &mut cwd),
         };
+        if repo.is_none()
+            && let Some(c) = &cwd
+        {
+            repo = repos
+                .entry(c.clone())
+                .or_insert_with(|| repo_of(Path::new(c)))
+                .clone();
+        }
         for (role, body) in parsed {
             let body = body.trim();
             if body.is_empty() {
@@ -147,8 +168,8 @@ fn refresh_file(conn: &Connection, agent: &str, path: &Path) -> Result<usize> {
             let body: String = body.chars().take(MAX_EVENT_CHARS).collect();
             let ts = d["timestamp"].as_str().and_then(iso_ts).unwrap_or(0);
             tx.execute(
-                "INSERT INTO events(session, agent, ts, cwd, role, text) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![session.as_deref().unwrap_or(""), agent, ts, cwd, role, body],
+                "INSERT INTO events(session, agent, ts, cwd, repo, role, text) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![session.as_deref().unwrap_or(""), agent, ts, cwd, repo, role, body],
             )?;
             tx.execute(
                 "INSERT INTO events_fts(rowid, text) VALUES (last_insert_rowid(), ?1)",
@@ -158,9 +179,10 @@ fn refresh_file(conn: &Connection, agent: &str, path: &Path) -> Result<usize> {
         }
     }
     tx.execute(
-        "INSERT INTO files(path, offset, session, cwd) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(path) DO UPDATE SET offset = excluded.offset, session = excluded.session, cwd = excluded.cwd",
-        params![key, offset + end as i64 + 1, session, cwd],
+        "INSERT INTO files(path, offset, session, cwd, repo) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(path) DO UPDATE SET offset = excluded.offset, session = excluded.session,
+           cwd = excluded.cwd, repo = excluded.repo",
+        params![key, offset + end as i64 + 1, session, cwd, repo],
     )?;
     tx.commit()?;
     Ok(added)
@@ -184,6 +206,7 @@ fn codex_event(
     d: &Value,
     session: &mut Option<String>,
     cwd: &mut Option<String>,
+    repo: &mut Option<String>,
 ) -> Vec<(&'static str, String)> {
     let p = &d["payload"];
     match (d["type"].as_str(), p["type"].as_str()) {
@@ -193,6 +216,9 @@ fn codex_event(
             }
             if let Some(c) = p["cwd"].as_str() {
                 *cwd = Some(c.to_string());
+            }
+            if let Some(u) = p["git"]["repository_url"].as_str() {
+                *repo = Some(normalize_remote(u));
             }
             vec![]
         }
@@ -271,6 +297,42 @@ fn claude_event(
     out
 }
 
+/// One key per repository, shared by all its clones and worktrees: the normalized
+/// `origin` URL, else the main checkout's path. `None` outside git or when the
+/// directory is gone.
+pub fn repo_of(dir: &Path) -> Option<String> {
+    if let Some(u) = crate::git::git(dir, &["remote", "get-url", "origin"]) {
+        return Some(normalize_remote(&u));
+    }
+    let common = crate::git::git(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let common = Path::new(&common);
+    let main = if common.file_name().is_some_and(|n| n == ".git") {
+        common.parent()?
+    } else {
+        common
+    };
+    Some(main.to_string_lossy().into_owned())
+}
+
+/// `git@github.com:a/b.git`, `https://github.com/a/b` and `ssh://git@github.com/a/b`
+/// all become `github.com/a/b`.
+fn normalize_remote(url: &str) -> String {
+    let u = url.trim().trim_end_matches('/').trim_end_matches(".git");
+    let u = u.split_once("://").map_or(u, |(_, rest)| rest);
+    let u = u.split_once('@').map_or(u, |(_, rest)| rest);
+    match u.split_once(':') {
+        // scp-like `host:path`; a numeric part is a port in a URL.
+        Some((host, path)) if !path.starts_with(|c: char| c.is_ascii_digit()) => {
+            format!("{host}/{path}")
+        }
+        _ => u.to_string(),
+    }
+    .to_lowercase()
+}
+
 /// "2026-12-01T17:49:38.538Z" -> unix seconds (UTC).
 fn iso_ts(s: &str) -> Option<i64> {
     let day = parse_since(s.get(..10)?)?;
@@ -303,7 +365,8 @@ pub struct Query<'a> {
     pub text: Option<&'a str>,
     /// Show events around this one, in its session, instead of searching.
     pub around: Option<i64>,
-    /// Only sessions whose working directory is inside this path.
+    /// Only sessions in this repository (any clone or worktree), or under this path
+    /// when it isn't one.
     pub project: Option<&'a Path>,
     pub since: Option<i64>,
     pub limit: usize,
@@ -318,29 +381,50 @@ pub fn query(conn: &Connection, q: &Query) -> Result<String> {
     let Some((all, any)) = q.text.and_then(fts_queries) else {
         return Err("pass 'query' or 'around'".into());
     };
+    let repo = q.project.and_then(repo_of);
     let prefix = q.project.map(|p| format!("{}%", p.to_string_lossy()));
     let since = q.since.unwrap_or(i64::MIN);
+    // bm25 is negative (lower is better). Scale it so what was said outranks raw tool
+    // output, and recent events outrank old ones (half weight at 90 days). Identical
+    // texts (fork copies, repeated commands) collapse to their best hit, so fetch extra.
     let mut stmt = conn.prepare(
         "SELECT e.id, e.ts, e.agent, e.session, e.role,
-                snippet(events_fts, 0, '«', '»', ' … ', 24)
+                snippet(events_fts, 0, '«', '»', ' … ', 24), e.text
          FROM events_fts JOIN events e ON e.id = events_fts.rowid
-         WHERE events_fts MATCH ?1 AND (?2 IS NULL OR e.cwd LIKE ?2) AND e.ts >= ?3
-         ORDER BY bm25(events_fts) LIMIT ?4",
+         WHERE events_fts MATCH ?1 AND e.ts >= ?3
+           AND (?2 IS NULL OR e.repo = ?6 OR (e.repo IS NULL AND e.cwd LIKE ?2))
+         ORDER BY bm25(events_fts)
+                  * CASE e.role WHEN 'user' THEN 2.0 WHEN 'assistant' THEN 1.5
+                                WHEN 'tool_call' THEN 1.0 ELSE 0.5 END
+                  / (1.0 + MAX(?5 - e.ts, 0) / 7776000.0)
+         LIMIT ?4",
     )?;
+    let now = crate::util::now();
     let mut lines = Vec::new();
     for m in [all, any] {
-        let rows = stmt.query_map(params![m, prefix, since, q.limit as i64], |r| {
-            Ok(format!(
-                "#{} {} {} {} {}: {}",
-                r.get::<_, i64>(0)?,
-                date(r.get(1)?),
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?.chars().take(8).collect::<String>(),
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?.replace('\n', " "),
-            ))
-        })?;
-        lines = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut seen = std::collections::HashSet::new();
+        let rows = stmt.query_map(
+            params![m, prefix, since, q.limit as i64 * 4, now, repo],
+            |r| {
+                let text: String = r.get(6)?;
+                if !seen.insert(text) {
+                    return Ok(None);
+                }
+                Ok(Some(format!(
+                    "#{} {} {} {} {}: {}",
+                    r.get::<_, i64>(0)?,
+                    date(r.get(1)?),
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?.chars().take(8).collect::<String>(),
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?.replace('\n', " "),
+                )))
+            },
+        )?;
+        lines = rows
+            .filter_map(|r| r.transpose())
+            .take(q.limit)
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         if !lines.is_empty() {
             break;
         }
@@ -382,6 +466,18 @@ fn around(conn: &Connection, id: i64, limit: usize) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalizes_remotes() {
+        for u in [
+            "git@github.com:Mistral/Cairn.git",
+            "https://github.com/mistral/cairn",
+            "ssh://git@github.com/mistral/cairn.git/",
+        ] {
+            assert_eq!(normalize_remote(u), "github.com/mistral/cairn", "{u}");
+        }
+        assert_eq!(normalize_remote("ssh://git@host:2222/a/b"), "host:2222/a/b");
+    }
 
     #[test]
     fn formats_dates() {
