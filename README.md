@@ -1,5 +1,8 @@
 # cairn
 
+> [!WARNING]
+> **Disclaimer:** in practice, a memory graph like this one does not significantly help the model. Agents perform about as well without it, so treat cairn as an experiment rather than a proven improvement.
+
 Persistent knowledge graph memory for AI agents.
 
 Agents waste a dozen tool calls per session rebuilding context they already worked out last time. cairn stores that knowledge as a graph (entities, facts, relations) in a local SQLite file and serves it over MCP. One `recall` searches it by exact text, keywords and meaning, and returns the matches with their facts and neighbours in a single block, in a few milliseconds.
